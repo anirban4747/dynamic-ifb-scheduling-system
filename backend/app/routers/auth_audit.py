@@ -1,4 +1,5 @@
 ﻿from datetime import datetime, timedelta, timezone
+import math
 import os
 from uuid import uuid4
 import bcrypt
@@ -16,6 +17,8 @@ JWT_SECRET = settings.auth_secret
 JWT_ALGORITHM = "HS256"
 TOKEN_EXPIRE_HOURS = 12
 IDLE_TIMEOUT_MINUTES = 30
+MAX_FAILED_ATTEMPTS = 5
+LOCKOUT_MINUTES = 15
 
 class LoginRequest(BaseModel):
     username: str
@@ -28,6 +31,12 @@ class CreateUserRequest(BaseModel):
     name: str = ""
     role: str = "planner"
 
+class UpdateUserRequest(BaseModel):
+    name: str | None = None
+    role: str | None = None
+    password: str | None = None
+    is_active: bool | None = None
+    unlock: bool | None = None
 
 class AuditEventRequest(BaseModel):
     action: str
@@ -73,6 +82,43 @@ def _parse_client_info(ua: str) -> str:
     os_name = "Windows" if "windows" in u else "macOS" if "mac os" in u else "Android" if "android" in u else "iOS" if ("iphone" in u or "ipad" in u) else "Linux" if "linux" in u else "OS"
     return f"{browser} / {os_name}"
 
+def _aware(dt):
+    if dt is None:
+        return None
+    return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+
+
+def _client_ip(request: Request) -> str:
+    forwarded = request.headers.get("x-forwarded-for", "")
+    if forwarded:
+        return forwarded.split(",")[0].strip()
+    return request.client.host if request.client else ""
+
+
+def _user_payload(u: PortalUser) -> dict:
+    now = datetime.now(timezone.utc)
+    lu = _aware(u.locked_until)
+    locked = bool(lu and lu > now)
+    return {
+        "id": u.id,
+        "username": u.username,
+        "name": u.name or u.username,
+        "role": u.role,
+        "isActive": u.is_active is not False,
+        "locked": locked,
+        "lockedUntil": lu.isoformat() if (locked and lu) else "",
+        "failedAttempts": 0 if (lu and not locked) else (u.failed_attempts or 0),
+    }
+
+
+def _revoke_user_sessions(db: Session, user_id: str, keep_sid: str | None = None) -> None:
+    now = datetime.now(timezone.utc)
+    for s in db.query(PortalSession).filter(PortalSession.user_id == user_id, PortalSession.status == "active").all():
+        if keep_sid and s.id == keep_sid:
+            continue
+        s.status = "signed_out"
+        s.last_active_at = now
+        s.ended_at = now
 
 def _sync_timed_out_sessions(db: Session, idle_minutes: int = IDLE_TIMEOUT_MINUTES) -> None:
     cutoff = datetime.now(timezone.utc) - timedelta(minutes=idle_minutes)
@@ -127,6 +173,8 @@ def _resolve_user_and_session(
     user = db.query(PortalUser).filter(PortalUser.id == payload.get("sub")).first()
     if not user:
         raise HTTPException(status_code=401, detail="User not found.")
+    if user.is_active is False:
+        raise HTTPException(status_code=401, detail="Account is disabled.")
 
     sid = payload.get("sid")
     sess = db.query(PortalSession).filter(PortalSession.id == sid).first() if sid else None
@@ -201,15 +249,75 @@ def record_audit(db: Session, username: str, role: str, action: str, summary: st
 @router.post("/auth/login")
 def login(body: LoginRequest, request: Request, db: Session = Depends(get_db)):
     ensure_default_admin(db)
-    user = db.query(PortalUser).filter(PortalUser.username == body.username.strip()).first()
-    if not user or not verify_password(body.password, user.password_hash):
+    uname = body.username.strip()
+    ip_note = _client_ip(request) or "unknown IP"
+    now = datetime.now(timezone.utc)
+
+    user = db.query(PortalUser).filter(PortalUser.username == uname).first()
+    if not user:
+        record_audit(
+            db, uname[:120] or "(blank)", "unknown", "LOGIN_FAILED",
+            f"Failed sign-in for unknown username from {ip_note}", "security",
+        )
         raise HTTPException(status_code=401, detail="Invalid username or password.")
 
+    # Locked? Reject even if the password is right, so guessing can't continue.
+    locked_until = _aware(user.locked_until)
+    if locked_until and locked_until > now:
+        mins = max(1, math.ceil((locked_until - now).total_seconds() / 60))
+        record_audit(
+            db, user.username, user.role, "LOGIN_BLOCKED",
+            f"Sign-in blocked, account locked ({mins} min left) from {ip_note}", "security",
+        )
+        raise HTTPException(
+            status_code=423,
+            detail=f"Account locked after too many failed attempts. Try again in {mins} minute(s), or ask an administrator to unlock it.",
+        )
+    if locked_until:  # lock has expired -> start fresh
+        user.locked_until = None
+        user.failed_attempts = 0
+        db.commit()
+
+    if not verify_password(body.password, user.password_hash):
+        user.failed_attempts = (user.failed_attempts or 0) + 1
+        attempts = user.failed_attempts
+        remaining = MAX_FAILED_ATTEMPTS - attempts
+        if remaining <= 0:
+            user.locked_until = now + timedelta(minutes=LOCKOUT_MINUTES)
+            db.commit()
+            record_audit(
+                db, user.username, user.role, "ACCOUNT_LOCKED",
+                f"Account locked for {LOCKOUT_MINUTES} minutes after {MAX_FAILED_ATTEMPTS} failed sign-ins from {ip_note}",
+                "security",
+            )
+            raise HTTPException(
+                status_code=423,
+                detail=f"Too many failed attempts. This account is locked for {LOCKOUT_MINUTES} minutes.",
+            )
+        db.commit()
+        record_audit(
+            db, user.username, user.role, "LOGIN_FAILED",
+            f"Failed sign-in (attempt {attempts} of {MAX_FAILED_ATTEMPTS}) from {ip_note}", "security",
+        )
+        detail = "Invalid username or password."
+        if remaining <= 2:
+            detail += f" {remaining} attempt{'s' if remaining != 1 else ''} left before the account is locked."
+        raise HTTPException(status_code=401, detail=detail)
+
+    if user.is_active is False:
+        record_audit(
+            db, user.username, user.role, "LOGIN_BLOCKED",
+            f"Sign-in blocked, account disabled, from {ip_note}", "security",
+        )
+        raise HTTPException(status_code=403, detail="This account has been disabled. Please contact an administrator.")
+
+    if user.failed_attempts or user.locked_until:
+        user.failed_attempts = 0
+        user.locked_until = None
+        db.commit()
+
     _sync_timed_out_sessions(db)
-    now = datetime.now(timezone.utc)
     sid = uuid4().hex[:16]
-    forwarded = request.headers.get("x-forwarded-for", "")
-    client_ip = forwarded.split(",")[0].strip() if forwarded else (request.client.host if request.client else "")
     db.add(
         PortalSession(
             id=sid,
@@ -222,7 +330,7 @@ def login(body: LoginRequest, request: Request, db: Session = Depends(get_db)):
             status="active",
             events_count=1,
             client_info=_parse_client_info(request.headers.get("user-agent", "")),
-            client_ip=client_ip,
+            client_ip=_client_ip(request),
         )
     )
     db.commit()
@@ -253,7 +361,7 @@ def list_users(current_user: PortalUser = Depends(get_current_user), db: Session
     users = db.query(PortalUser).order_by(PortalUser.created_at.asc()).all()
     return {
         "users": [
-            {"id": u.id, "username": u.username, "name": u.name or u.username, "role": u.role}
+            _user_payload(u)
             for u in users
         ]
     }
@@ -286,6 +394,144 @@ def create_user(
     record_audit(db, current_user.username, current_user.role, "USER_CREATE", f"Created user {uname} ({role})", "admin")
     return {"user": {"id": new_u.id, "username": new_u.username, "name": new_u.name, "role": new_u.role}}
 
+@router.patch("/users/{user_id}")
+def update_user(
+    user_id: str,
+    body: UpdateUserRequest,
+    authorization: str | None = Header(default=None),
+    current_user: PortalUser = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    if current_user.role != "admin":
+        raise HTTPException(status_code=403, detail="Admin privileges required.")
+    target = db.query(PortalUser).filter(PortalUser.id == user_id).first()
+    if not target:
+        raise HTTPException(status_code=404, detail="User not found.")
+
+    is_self = target.id == current_user.id
+    now = datetime.now(timezone.utc)
+    changes: list[str] = []
+    revoke = False
+
+    if body.name is not None:
+        new_name = body.name.strip() or target.username
+        if new_name != (target.name or target.username):
+            target.name = new_name
+            changes.append("name updated")
+
+    if body.role is not None and body.role != target.role:
+        if body.role not in {"admin", "planner"}:
+            raise HTTPException(status_code=400, detail="Role must be admin or planner.")
+        if is_self:
+            raise HTTPException(status_code=400, detail="You cannot change your own role.")
+        changes.append(f"role {target.role} → {body.role}")
+        target.role = body.role
+
+    if body.is_active is not None and body.is_active != (target.is_active is not False):
+        if is_self:
+            raise HTTPException(status_code=400, detail="You cannot disable your own account.")
+        target.is_active = body.is_active
+        changes.append("account enabled" if body.is_active else "account disabled")
+        if not body.is_active:
+            revoke = True
+
+    if body.password:
+        if len(body.password) < 6:
+            raise HTTPException(status_code=400, detail="Password must be at least 6 characters.")
+        target.password_hash = hash_password(body.password)
+        target.failed_attempts = 0
+        target.locked_until = None
+        changes.append("password reset")
+        revoke = True
+
+    if body.unlock:
+        lu = _aware(target.locked_until)
+        if (lu and lu > now) or (target.failed_attempts or 0) > 0:
+            target.failed_attempts = 0
+            target.locked_until = None
+            changes.append("unlocked / failed attempts cleared")
+
+    if not changes:
+        return {"user": _user_payload(target)}
+
+    if revoke:
+        _revoke_user_sessions(db, target.id, keep_sid=_extract_sid(authorization) if is_self else None)
+    db.commit()
+    record_audit(
+        db, current_user.username, current_user.role, "USER_UPDATE",
+        f"Updated user {target.username}: " + "; ".join(changes), "admin",
+    )
+    return {"user": _user_payload(target)}
+
+@router.patch("/users/{user_id}")
+def update_user(
+    user_id: str,
+    body: UpdateUserRequest,
+    authorization: str | None = Header(default=None),
+    current_user: PortalUser = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    if current_user.role != "admin":
+        raise HTTPException(status_code=403, detail="Admin privileges required.")
+    target = db.query(PortalUser).filter(PortalUser.id == user_id).first()
+    if not target:
+        raise HTTPException(status_code=404, detail="User not found.")
+
+    is_self = target.id == current_user.id
+    now = datetime.now(timezone.utc)
+    changes: list[str] = []
+    revoke = False
+
+    if body.name is not None:
+        new_name = body.name.strip() or target.username
+        if new_name != (target.name or target.username):
+            target.name = new_name
+            changes.append("name updated")
+
+    if body.role is not None and body.role != target.role:
+        if body.role not in {"admin", "planner"}:
+            raise HTTPException(status_code=400, detail="Role must be admin or planner.")
+        if is_self:
+            raise HTTPException(status_code=400, detail="You cannot change your own role.")
+        changes.append(f"role {target.role} → {body.role}")
+        target.role = body.role
+
+    if body.is_active is not None and body.is_active != (target.is_active is not False):
+        if is_self:
+            raise HTTPException(status_code=400, detail="You cannot disable your own account.")
+        target.is_active = body.is_active
+        changes.append("account enabled" if body.is_active else "account disabled")
+        if not body.is_active:
+            revoke = True
+
+    if body.password:
+        if len(body.password) < 6:
+            raise HTTPException(status_code=400, detail="Password must be at least 6 characters.")
+        target.password_hash = hash_password(body.password)
+        target.failed_attempts = 0
+        target.locked_until = None
+        changes.append("password reset")
+        revoke = True
+
+    if body.unlock:
+        lu = _aware(target.locked_until)
+        if (lu and lu > now) or (target.failed_attempts or 0) > 0:
+            target.failed_attempts = 0
+            target.locked_until = None
+            changes.append("unlocked / failed attempts cleared")
+
+    if not changes:
+        return {"user": _user_payload(target)}
+
+    if revoke:
+        _revoke_user_sessions(db, target.id, keep_sid=_extract_sid(authorization) if is_self else None)
+    db.commit()
+    record_audit(
+        db, current_user.username, current_user.role, "USER_UPDATE",
+        f"Updated user {target.username}: " + "; ".join(changes), "admin",
+    )
+    return {"user": _user_payload(target)}
+    
 @router.delete("/users/{user_id}")
 def delete_user(
     user_id: str,

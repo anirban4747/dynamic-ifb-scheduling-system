@@ -1,4 +1,6 @@
-﻿from datetime import datetime, timezone
+﻿import re
+from pydantic import BaseModel, Field
+from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
@@ -161,6 +163,66 @@ def download_snapshot(snapshot_id: str, db: Session = Depends(get_db)):
     from fastapi.responses import FileResponse
     return FileResponse(path=matching[0], filename=snap.filename, media_type="application/octet-stream")
 
+class RowEditRequest(BaseModel):
+    month: str
+    commitment: int | None = Field(default=None, ge=0, le=100_000_000)
+    dispatched: int | None = Field(default=None, ge=0, le=100_000_000)
+
+
+@router.patch("/rows/{row_id}")
+def edit_schedule_row(
+    row_id: int,
+    body: RowEditRequest,
+    current_user: PortalUser = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    if not re.fullmatch(r"\d{4}-(0[1-9]|1[0-2])", body.month):
+        raise HTTPException(status_code=400, detail="Invalid month.")
+    if body.commitment is None and body.dispatched is None:
+        raise HTTPException(status_code=400, detail="Nothing to update.")
+    row = db.query(ScheduleRow).filter(ScheduleRow.id == row_id).first()
+    if not row:
+        raise HTTPException(status_code=404, detail="Schedule row not found.")
+
+    changes: list[str] = []
+    if body.commitment is not None:
+        commits = dict(row.monthly_commitments or {})
+        old = (
+            _to_int(commits[body.month])
+            if body.month in commits
+            else _to_int((row.monthly_schedules or {}).get(body.month))
+        )
+        if old != body.commitment:
+            commits[body.month] = body.commitment
+            row.monthly_commitments = commits
+            changes.append(f"commitment {old} → {body.commitment}")
+    if body.dispatched is not None:
+        disp = dict(row.monthly_dispatches or {})
+        old = _to_int(disp.get(body.month))
+        if old != body.dispatched:
+            disp[body.month] = body.dispatched
+            row.monthly_dispatches = disp
+            changes.append(f"dispatch {old} → {body.dispatched}")
+
+    if changes:
+        db.commit()
+        part_label = f"{row.customer} / {row.part_no}".strip(" /")
+        record_audit(
+            db, current_user.username, current_user.role, "ROW_EDIT",
+            f"Edited {part_label} ({body.month}): " + "; ".join(changes), "change",
+        )
+
+    commits_now = row.monthly_commitments or {}
+    return {
+        "status": "ok",
+        "changed": bool(changes),
+        "id": row.id,
+        "month": body.month,
+        "commitment": _to_int(commits_now[body.month])
+        if body.month in commits_now
+        else _to_int((row.monthly_schedules or {}).get(body.month)),
+        "dispatched": _to_int((row.monthly_dispatches or {}).get(body.month)),
+    }
 
 @router.delete("/rows/{row_id}")
 def delete_schedule_row(

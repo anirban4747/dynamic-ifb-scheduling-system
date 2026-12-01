@@ -1,4 +1,5 @@
-﻿from fastapi import FastAPI
+﻿from sqlalchemy import inspect, text
+from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from app.config import settings
 from app.db import Base, engine
@@ -7,6 +8,22 @@ from app.models import AuditLog, PortalUser, ScheduleRow, ScheduleSnapshot
 from app.routers import auth_audit, schedules
 
 Base.metadata.create_all(bind=engine)
+
+def _ensure_user_columns() -> None:
+    """create_all() never alters existing tables, so add the new columns by hand (SQLite)."""
+    existing = {c["name"] for c in inspect(engine).get_columns("portal_users")}
+    wanted = {
+        "is_active": "INTEGER NOT NULL DEFAULT 1",
+        "failed_attempts": "INTEGER NOT NULL DEFAULT 0",
+        "locked_until": "DATETIME",
+    }
+    with engine.begin() as conn:
+        for col, ddl in wanted.items():
+            if col not in existing:
+                conn.execute(text(f"ALTER TABLE portal_users ADD COLUMN {col} {ddl}"))
+
+
+_ensure_user_columns()
 
 app = FastAPI(
     title=settings.app_name,

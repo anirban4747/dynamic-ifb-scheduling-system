@@ -9,6 +9,10 @@ export type PortalUserInfo = {
   username: string;
   name: string;
   role: string;
+  isActive?: boolean;
+  locked?: boolean;
+  lockedUntil?: string;
+  failedAttempts?: number;
 };
 
 export type AuditLogItem = {
@@ -220,6 +224,24 @@ export async function deleteUser(userId: string): Promise<void> {
   await apiFetch(`/api/users/${encodeURIComponent(userId)}`, { method: "DELETE" });
 }
 
+export async function updateUser(
+  userId: string,
+  payload: { name?: string; role?: "admin" | "planner"; password?: string; isActive?: boolean; unlock?: boolean }
+): Promise<PortalUserInfo> {
+  const body: Record<string, unknown> = {};
+  if (payload.name !== undefined) body.name = payload.name;
+  if (payload.role !== undefined) body.role = payload.role;
+  if (payload.password !== undefined) body.password = payload.password;
+  if (payload.isActive !== undefined) body.is_active = payload.isActive;
+  if (payload.unlock) body.unlock = true;
+  const data = await apiFetch<{ user: PortalUserInfo }>(`/api/users/${encodeURIComponent(userId)}`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  return data.user;
+}
+
 export async function fetchAuditLogs(limit = 100): Promise<AuditLogItem[]> {
   const data = await apiFetch<{ logs: AuditLogItem[] }>(`/api/audit/logs?limit=${limit}`);
   return data.logs || [];
@@ -244,6 +266,17 @@ export async function fetchScheduleRows(snapshotId = "__ALL__"): Promise<Schedul
 
 export async function deleteScheduleRow(rowId: number): Promise<void> {
   await apiFetch(`/api/schedules/rows/${rowId}`, { method: "DELETE" });
+}
+
+export async function updateScheduleRow(
+  rowId: number,
+  payload: { month: string; commitment?: number; dispatched?: number }
+): Promise<{ status: string; changed: boolean; id: number; month: string; commitment: number; dispatched: number }> {
+  return apiFetch(`/api/schedules/rows/${rowId}`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
 }
 
 export async function postAuditEvent(action: string, summary: string, category = "dashboard"): Promise<void> {

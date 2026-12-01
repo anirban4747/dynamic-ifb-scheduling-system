@@ -1,6 +1,6 @@
 ﻿"use client";
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import {
   AnalyticsResponse,
@@ -25,6 +25,8 @@ import {
   PortalUserInfo,
   SnapshotItem,
   uploadScheduleWorkbook,
+  updateScheduleRow,
+  updateUser,
 } from "@/lib/api";
 
 const MONTH_NAMES = [
@@ -42,8 +44,20 @@ type TabKey = "dashboard" | "analysis" | "records" | "upload" | "users" | "logs"
 type AnalysisScope =
   | { type: "all" }
   | { type: "line"; line: string; label: string }
-  | { type: "customer"; customer: string; label: string }
-  | { type: "part"; customer: string; partNo: string; line: string; label: string };
+  | { type: "company"; company: string; label: string }
+  | { type: "plant"; company: string; customer: string; label: string }
+  | { type: "part"; company: string; customer: string; partNo: string; line: string; label: string };
+
+type AuditScope = { user: string | null; action: string | null };
+
+function humanizeAction(a: string): string {
+  const s = (a || "").replace(/_/g, " ").toLowerCase();
+  return s.charAt(0).toUpperCase() + s.slice(1);
+}
+
+function auditScopeText(s: AuditScope): string {
+  return `${s.user ?? "All users"} · ${s.action ? humanizeAction(s.action) : "All activity"}`;
+}
 
 type CmpSortKey =
   | "customer"
@@ -77,6 +91,21 @@ function getCompany(name: string): string {
     if (re.test(raw)) return label;
   }
   return raw.split(",")[0].trim() || raw;
+}
+
+// "MATS, Pune1" -> "Pune1", "IFBAPL Door BLR" -> "Door BLR", "MATS" -> "Main / unspecified"
+function normCust(v: string | null | undefined): string {
+  const s = (v || "").replace(/\s+/g, " ").trim();
+  return s || "Unknown";
+}
+function getPlantLabel(customer: string, company: string): string {
+  const raw = (customer || "").replace(/\s+/g, " ").trim();
+  if (raw.toLowerCase().startsWith(company.toLowerCase())) {
+    const rest = raw.slice(company.length).replace(/^[,\s\-]+/, "").trim();
+    return rest || "Main / unspecified";
+  }
+  const parts = raw.split(",");
+  return parts.length > 1 ? parts.slice(1).join(",").trim() || raw : raw;
 }
 
 function shiftMonthKey(ym: string, offset: number): string {
@@ -167,6 +196,105 @@ const SUPPORTED_EXCEL_COLUMNS = [
   "Final Schedule Variance", "Achievement", "Backlog",
 ];
 
+function EditableQty({
+  value,
+  onSave,
+  title,
+}: {
+  value: number;
+  onSave: (next: number) => Promise<void>;
+  title?: string;
+}) {
+  const [editing, setEditing] = useState(false);
+  const [draft, setDraft] = useState("");
+  const [invalid, setInvalid] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const finishedRef = useRef(false);
+
+  function parseDraft(): number | null {
+    const cleaned = draft.replace(/[,\s]/g, "");
+    if (!/^\d+$/.test(cleaned)) return null;
+    const n = Number(cleaned);
+    return Number.isSafeInteger(n) ? n : null;
+  }
+
+  function startEdit() {
+    finishedRef.current = false;
+    setDraft(String(value));
+    setInvalid(false);
+    setEditing(true);
+  }
+
+  function cancel() {
+    finishedRef.current = true;
+    setInvalid(false);
+    setEditing(false);
+  }
+
+  async function commit(fromBlur: boolean) {
+    if (finishedRef.current) return;
+    const n = parseDraft();
+    if (n === null) {
+      if (fromBlur) cancel();
+      else setInvalid(true);
+      return;
+    }
+    finishedRef.current = true;
+    if (n === value) {
+      setEditing(false);
+      return;
+    }
+    setSaving(true);
+    try {
+      await onSave(n);
+    } finally {
+      setSaving(false);
+      setEditing(false);
+    }
+  }
+
+  if (saving) return <span className="text-slate-400">Saving…</span>;
+
+  if (!editing) {
+    return (
+      <button
+        type="button"
+        title={title ?? "Click to edit"}
+        onClick={startEdit}
+        className="min-w-14 cursor-text rounded border border-transparent px-1.5 py-0.5 text-right tabular-nums hover:border-blue-300 hover:bg-blue-50"
+      >
+        {formatNumber(value)}
+      </button>
+    );
+  }
+
+  return (
+    <input
+      autoFocus
+      inputMode="numeric"
+      value={draft}
+      onChange={(e) => {
+        setDraft(e.target.value);
+        setInvalid(false);
+      }}
+      onFocus={(e) => e.currentTarget.select()}
+      onBlur={() => commit(true)}
+      onKeyDown={(e) => {
+        if (e.key === "Enter") {
+          e.preventDefault();
+          commit(false);
+        } else if (e.key === "Escape") {
+          e.preventDefault();
+          cancel();
+        }
+      }}
+      className={`w-20 rounded border px-1.5 py-0.5 text-right text-xs tabular-nums focus:ring-2 focus:outline-none ${
+        invalid ? "border-red-400 focus:ring-red-200" : "border-blue-400 focus:ring-blue-200"
+      }`}
+    />
+  );
+}
+
 export default function Home() {
   const [activeTab, setActiveTab] = useState<TabKey>("dashboard");
   const router = useRouter();
@@ -244,11 +372,21 @@ export default function Home() {
   const [newUsername, setNewUsername] = useState<string>("");
   const [newPassword, setNewPassword] = useState<string>("");
   const [newRole, setNewRole] = useState<"planner" | "admin">("planner");
+  const [editUser, setEditUser] = useState<PortalUserInfo | null>(null);
+  const [editName, setEditName] = useState<string>("");
+  const [editRole, setEditRole] = useState<"planner" | "admin">("planner");
+  const [editPassword, setEditPassword] = useState<string>("");
+  const [editActive, setEditActive] = useState<boolean>(true);
+  const [editSaving, setEditSaving] = useState<boolean>(false);
 
   const [auditLogs, setAuditLogs] = useState<AuditLogItem[]>([]);
   const [auditView, setAuditView] = useState<"logs" | "sessions">("logs");
   const [auditCategory, setAuditCategory] = useState<string>("all");
   const [auditSearch, setAuditSearch] = useState<string>("");
+  const [auditScope, setAuditScope] = useState<AuditScope>({ user: null, action: null });
+  const [auditDropdownOpen, setAuditDropdownOpen] = useState<boolean>(false);
+  const [auditActiveIdx, setAuditActiveIdx] = useState<number>(-1);
+  const auditDropdownRef = useRef<HTMLDivElement | null>(null);
 
   const [scheduleRows, setScheduleRows] = useState<ScheduleRowItem[]>([]);
   const [auditSessions, setAuditSessions] = useState<AuditSessionItem[]>([]);
@@ -258,6 +396,7 @@ export default function Home() {
   const [lineSortKey, setLineSortKey] = useState<"line" | "commitment" | "dispatched" | "fillRate" | "shortfall">("fillRate");
   const [lineSortDir, setLineSortDir] = useState<"asc" | "desc">("desc");
   const [matrixMetric, setMatrixMetric] = useState<"fill" | "shortfall">("fill");
+  const [expandedCompanies, setExpandedCompanies] = useState<Set<string>>(new Set());
   const [scopeActiveIdx, setScopeActiveIdx] = useState<number>(-1);
   const [showShortcuts, setShowShortcuts] = useState<boolean>(false);
 
@@ -635,22 +774,24 @@ const analysisAvailableMonths = useMemo(() => {
 
   // Options for the Customer / Part / Line searchable dropdown
   const scopeMenuData = useMemo(() => {
-    const uniqueParts = new Map<
-      string,
-      { customer: string; partNo: string; customerPartNo: string; line: string; description: string }
-    >();
-    const lineStats = new Map<string, { companies: Set<string>; parts: Set<string> }>();
-    const custStats = new Map<string, Set<string>>();
-
+    type PartInfo = {
+      company: string;
+      customer: string;
+      partNo: string;
+      customerPartNo: string;
+      line: string;
+      description: string;
+    };
+    const uniq = new Map<string, PartInfo>();
     for (const r of scheduleRows) {
-      const customer = (r.customerGroup || r.customer || "Unknown").trim();
+      const customer = normCust(r.customerGroup || r.customer);
       const partNo = (r.partNo || "-").trim();
       const rawLine = (r.line || "").trim();
       const line = !rawLine || /^\d+$/.test(rawLine) ? "Uncategorized" : rawLine;
       const pkey = `${customer}||${partNo}`;
-
-      if (!uniqueParts.has(pkey)) {
-        uniqueParts.set(pkey, {
+      if (!uniq.has(pkey)) {
+        uniq.set(pkey, {
+          company: getCompany(customer),
           customer,
           partNo,
           customerPartNo: (r.customerPartNo || "").trim(),
@@ -658,48 +799,85 @@ const analysisAvailableMonths = useMemo(() => {
           description: (r.productDescription || "").trim(),
         });
       }
-
-      if (!lineStats.has(line)) lineStats.set(line, { companies: new Set(), parts: new Set() });
-      lineStats.get(line)!.companies.add(customer);
-      lineStats.get(line)!.parts.add(pkey);
-
-      if (!custStats.has(customer)) custStats.set(customer, new Set());
-      custStats.get(customer)!.add(pkey);
     }
+    const allParts = [...uniq.values()];
 
-    const lines = [...lineStats.entries()]
-      .map(([line, st]) => ({ line, companies: st.companies.size, parts: st.parts.size }))
-      .sort((a, b) => a.line.localeCompare(b.line));
-
-    const customers = [...custStats.entries()]
-      .map(([customer, parts]) => ({ customer, parts: parts.size }))
-      .sort((a, b) => a.customer.localeCompare(b.customer));
-
-    const parts = [...uniqueParts.values()].sort(
-      (a, b) => a.customer.localeCompare(b.customer) || a.partNo.localeCompare(b.partNo)
-    );
+    // Which parts the menu is about: everything, one line, or the selected company
+    let ctxParts = allParts;
+    if (analysisScope.type === "line") {
+      const ln = analysisScope.line;
+      ctxParts = allParts.filter((p) => p.line === ln);
+    } else if (analysisScope.type !== "all") {
+      const co = analysisScope.company;
+      ctxParts = allParts.filter((p) => p.company === co);
+    }
 
     const tokens =
       analysisScope.type === "all"
         ? analysisScopeText.trim().toLowerCase().split(/\s+/).filter(Boolean)
         : [];
+    const match = (h: string) =>
+      tokens.length === 0 || tokens.every((t) => h.toLowerCase().includes(t));
 
-    const matchTokens = (haystack: string) =>
-      tokens.length === 0 || tokens.every((t) => haystack.toLowerCase().includes(t));
+    const lineMap = new Map<string, { companies: Set<string>; parts: number }>();
+    for (const p of allParts) {
+      const l = lineMap.get(p.line) || { companies: new Set<string>(), parts: 0 };
+      l.companies.add(p.company);
+      l.parts += 1;
+      lineMap.set(p.line, l);
+    }
+
+    const coMap = new Map<string, { plants: Set<string>; parts: number }>();
+    const plMap = new Map<string, { company: string; customer: string; parts: number }>();
+    for (const p of ctxParts) {
+      const c = coMap.get(p.company) || { plants: new Set<string>(), parts: 0 };
+      c.plants.add(p.customer);
+      c.parts += 1;
+      coMap.set(p.company, c);
+
+      const pk = `${p.company}||${p.customer}`;
+      const pl = plMap.get(pk) || { company: p.company, customer: p.customer, parts: 0 };
+      pl.parts += 1;
+      plMap.set(pk, pl);
+    }
+
+    const inCompanyScope =
+      analysisScope.type === "company" || analysisScope.type === "plant" || analysisScope.type === "part";
+    const showLines = analysisScope.type === "all" || analysisScope.type === "line";
+    const showCompanies = showLines;
+    const showPlants = inCompanyScope || tokens.length > 0;
 
     return {
-      totalParts: uniqueParts.size,
-      lines: lines.filter((l) => matchTokens(`all companies ${l.line}`)),
-      customers: customers.filter((c) => matchTokens(c.customer)),
-      parts: parts.filter((p) =>
-        matchTokens(`${p.customer} ${p.partNo} ${p.customerPartNo} ${p.line} ${p.description}`)
-      ),
+      totalParts: allParts.length,
+      lines: showLines
+        ? [...lineMap.entries()]
+            .map(([line, v]) => ({ line, companies: v.companies.size, parts: v.parts }))
+            .filter((l) => match(l.line))
+            .sort((a, b) => a.line.localeCompare(b.line))
+        : [],
+      companies: showCompanies
+        ? [...coMap.entries()]
+            .map(([company, v]) => ({ company, plants: v.plants.size, parts: v.parts }))
+            .filter((c) => match(c.company))
+            .sort((a, b) => a.company.localeCompare(b.company))
+        : [],
+      plants: showPlants
+        ? [...plMap.values()]
+            .filter((p) => match(p.customer))
+            .sort((a, b) => a.company.localeCompare(b.company) || a.customer.localeCompare(b.customer))
+        : [],
+      parts: ctxParts
+        .filter((p) =>
+          match(`${p.company} ${p.customer} ${p.partNo} ${p.customerPartNo} ${p.line} ${p.description}`)
+        )
+        .sort((a, b) => a.customer.localeCompare(b.customer) || a.partNo.localeCompare(b.partNo)),
     };
   }, [scheduleRows, analysisScope, analysisScopeText]);
 
   const analysisScopeLabel = useMemo(() => {
     if (analysisScope.type === "line") return `All customers · ${analysisScope.line}`;
-    if (analysisScope.type === "customer") return `${analysisScope.customer} · All parts`;
+    if (analysisScope.type === "company") return `${analysisScope.company} · All plants & parts`;
+    if (analysisScope.type === "plant") return `${analysisScope.customer} · All parts`;
     if (analysisScope.type === "part") return `${analysisScope.customer} · ${analysisScope.partNo}`;
     if (analysisScopeText.trim()) return `Filter: "${analysisScopeText.trim()}"`;
     return "All customers · All parts";
@@ -713,13 +891,14 @@ const analysisAvailableMonths = useMemo(() => {
         : [];
 
     const scopedRows = scheduleRows.filter((r) => {
-      const customer = (r.customerGroup || r.customer || "Unknown").trim();
+      const customer = normCust(r.customerGroup || r.customer);
       const partNo = (r.partNo || "-").trim();
       const rawLine = (r.line || "").trim();
       const line = !rawLine || /^\d+$/.test(rawLine) ? "Uncategorized" : rawLine;
 
       if (analysisScope.type === "line") return line === analysisScope.line;
-      if (analysisScope.type === "customer") return customer === analysisScope.customer;
+      if (analysisScope.type === "company") return getCompany(customer) === analysisScope.company;
+      if (analysisScope.type === "plant") return customer === analysisScope.customer;
       if (analysisScope.type === "part") {
         return customer === analysisScope.customer && partNo === analysisScope.partNo;
       }
@@ -792,7 +971,7 @@ const analysisAvailableMonths = useMemo(() => {
     >();
 
     for (const r of scopedRows) {
-      const customer = (r.customerGroup || r.customer || "Unknown").trim();
+      const customer = normCust(r.customerGroup || r.customer);
       const partNo = (r.partNo || "-").trim();
       const line = (r.line || "-").trim() || "-";
       const pkey = `${customer}||${partNo}`;
@@ -859,7 +1038,7 @@ const analysisAvailableMonths = useMemo(() => {
 
     const scopedForPair = new Map<string, ScheduleRowItem[]>();
     for (const r of scopedRows) {
-      const customer = (r.customerGroup || r.customer || "Unknown").trim();
+      const customer = normCust(r.customerGroup || r.customer);
       const partNo = (r.partNo || "-").trim();
       const pkey = `${customer}||${partNo}`;
       if (!scopedForPair.has(pkey)) scopedForPair.set(pkey, []);
@@ -1012,12 +1191,20 @@ const analysisAvailableMonths = useMemo(() => {
     };
   }, [scheduleRows, analysisScope, analysisScopeText, analysisAvailableMonths, selectedMonth, compareMonthKey, targetPercent]);
 
-  function toggleCmpSort(key: CmpSortKey) {
+  function pickScope(scope: AnalysisScope, text: string) {
+    setAnalysisScope(scope);
+    setAnalysisScopeText(text);
+    setScopeDropdownOpen(false);
+    setScopeActiveIdx(-1);
+  }
+
+    function toggleCmpSort(key: CmpSortKey) {
     if (cmpSortKey === key) {
       setCmpSortDir((prev) => (prev === "asc" ? "desc" : "asc"));
     } else {
       setCmpSortKey(key);
-      const ascDefault = key === "customer" || key === "partNo" || key === "line" || key === "status" || key === "diff";
+      const ascDefault =
+        key === "customer" || key === "partNo" || key === "line" || key === "status" || key === "diff";
       setCmpSortDir(ascDefault ? "asc" : "desc");
     }
   }
@@ -1093,9 +1280,12 @@ const analysisAvailableMonths = useMemo(() => {
     const cells = new Map<string, MCell>();
     const rowTot = new Map<string, MCell>();
     const colTot = new Map<string, MCell>();
+    const plantCells = new Map<string, MCell>(); // company||customer||line
+    const plantTot = new Map<string, MCell>(); // company||customer
+    const plantsByCompany = new Map<string, Set<string>>();
     const grand = blank();
 
-    const addTo = (m: Map<string, MCell>, key: string, p: { commitment: number; dispatched: number; shortfall: number }) => {
+    const addTo = (m: Map<string, MCell>, key: string, p: MCell) => {
       const cur = m.get(key) || blank();
       cur.commitment += p.commitment;
       cur.dispatched += p.dispatched;
@@ -1115,6 +1305,10 @@ const analysisAvailableMonths = useMemo(() => {
       addTo(cells, `${company}||${line}`, item);
       addTo(rowTot, company, item);
       addTo(colTot, line, item);
+      addTo(plantCells, `${company}||${p.customer}||${line}`, item);
+      addTo(plantTot, `${company}||${p.customer}`, item);
+      if (!plantsByCompany.has(company)) plantsByCompany.set(company, new Set());
+      plantsByCompany.get(company)!.add(p.customer);
       grand.commitment += item.commitment;
       grand.dispatched += item.dispatched;
       grand.shortfall += item.shortfall;
@@ -1127,8 +1321,29 @@ const analysisAvailableMonths = useMemo(() => {
       .sort((a, b) => b[1].commitment - a[1].commitment)
       .map(([k]) => k);
 
-    return { companies, lines, cells, rowTot, colTot, grand };
+    // Plants per company, biggest commitment first
+    const companyPlants = new Map<string, string[]>();
+    for (const [co, set] of plantsByCompany.entries()) {
+      companyPlants.set(
+        co,
+        [...set].sort(
+          (a, b) =>
+            (plantTot.get(`${co}||${b}`)?.commitment ?? 0) - (plantTot.get(`${co}||${a}`)?.commitment ?? 0)
+        )
+      );
+    }
+
+    return { companies, lines, cells, rowTot, colTot, grand, plantCells, plantTot, companyPlants };
   }, [analysisComputed.parts]);
+
+  function toggleCompany(co: string) {
+    setExpandedCompanies((prev) => {
+      const next = new Set(prev);
+      if (next.has(co)) next.delete(co);
+      else next.add(co);
+      return next;
+    });
+  }
 
   function matrixTone(commitment: number, dispatched: number): string {
     if (commitment <= 0 && dispatched <= 0) return "text-slate-300";
@@ -1167,6 +1382,85 @@ const analysisAvailableMonths = useMemo(() => {
       </>
     );
   }
+
+  const companyMonthHeatmap = useMemo(() => {
+    type HCell = { commitment: number; dispatched: number };
+    const cells = new Map<string, HCell>(); // company||month
+    const colTot = new Map<string, HCell>(); // month
+    const ytd = new Map<string, HCell>(); // company
+    const ytdTotal: HCell = { commitment: 0, dispatched: 0 };
+    const out = {
+      months: [] as string[],
+      companies: [] as string[],
+      cells,
+      colTot,
+      ytd,
+      ytdTotal,
+      fyLabel: "",
+    };
+
+    const sel = selectedMonth || analysisAvailableMonths[analysisAvailableMonths.length - 1] || "";
+    if (!/^\d{4}-\d{2}$/.test(sel)) return out;
+
+    // Indian financial year: April to March
+    const [sy, sm] = sel.split("-").map(Number);
+    const fyStartYear = sm >= 4 ? sy : sy - 1;
+    const fyStart = `${fyStartYear}-04`;
+    const fyEnd = `${fyStartYear + 1}-03`;
+    out.fyLabel = `FY ${fyStartYear}-${String(fyStartYear + 1).slice(-2)}`;
+
+    const add = (m: Map<string, HCell>, key: string, c: number, d: number) => {
+      const cur = m.get(key) || { commitment: 0, dispatched: 0 };
+      cur.commitment += c;
+      cur.dispatched += d;
+      m.set(key, cur);
+    };
+
+    const companySet = new Set<string>();
+    for (const r of scheduleRows) {
+      const company = getCompany(normCust(r.customerGroup || r.customer));
+      const sched = r.monthlySchedules || {};
+      const commits = r.monthlyCommitments || {};
+      const disps = r.monthlyDispatches || {};
+      const keys = new Set([...Object.keys(sched), ...Object.keys(commits), ...Object.keys(disps)]);
+      for (const mk of keys) {
+        if (mk < fyStart || mk > fyEnd) continue;
+        const c = Object.prototype.hasOwnProperty.call(commits, mk)
+          ? Number(commits[mk] || 0)
+          : Number(sched[mk] || 0);
+        const d = Number(disps[mk] || 0);
+        if (!c && !d) continue;
+        companySet.add(company);
+        add(cells, `${company}||${mk}`, c, d);
+        add(colTot, mk, c, d);
+      }
+    }
+
+    // Only months where something has actually been dispatched (skips future planned months)
+    out.months = [...colTot.entries()]
+      .filter(([, v]) => v.dispatched > 0)
+      .map(([k]) => k)
+      .sort();
+
+    // FY year-to-date: from April up to the selected month
+    const ytdMonths = out.months.filter((m) => m <= sel);
+    for (const co of companySet) {
+      for (const mk of ytdMonths) {
+        const c = cells.get(`${co}||${mk}`);
+        if (!c) continue;
+        add(ytd, co, c.commitment, c.dispatched);
+        ytdTotal.commitment += c.commitment;
+        ytdTotal.dispatched += c.dispatched;
+      }
+    }
+
+    out.companies = [...companySet]
+      .filter((co) => out.months.some((mk) => cells.has(`${co}||${mk}`)))
+      .sort((a, b) => (ytd.get(b)?.commitment ?? 0) - (ytd.get(a)?.commitment ?? 0));
+
+    return out;
+  }, [scheduleRows, selectedMonth, analysisAvailableMonths]);
+
   function toggleLineSort(key: "line" | "commitment" | "dispatched" | "fillRate" | "shortfall") {
     if (lineSortKey === key) {
       setLineSortDir((prev) => (prev === "asc" ? "desc" : "asc"));
@@ -1206,6 +1500,98 @@ const analysisAvailableMonths = useMemo(() => {
         .includes(q);
     });
   }, [scheduleRows, recordsSearch, recordsCustomer, hideZeroActivity]);
+
+  async function saveRowQty(
+    rowId: number,
+    month: string,
+    field: "commitment" | "dispatched",
+    value: number,
+    partNo: string
+  ) {
+    try {
+      const payload = field === "commitment" ? { month, commitment: value } : { month, dispatched: value };
+      const res = await updateScheduleRow(rowId, payload);
+      setScheduleRows((prev) =>
+        prev.map((r) =>
+          r.id !== rowId
+            ? r
+            : {
+                ...r,
+                monthlyCommitments:
+                  field === "commitment" ? { ...r.monthlyCommitments, [month]: res.commitment } : r.monthlyCommitments,
+                monthlyDispatches:
+                  field === "dispatched" ? { ...r.monthlyDispatches, [month]: res.dispatched } : r.monthlyDispatches,
+              }
+        )
+      );
+      if (res.changed) {
+        setStatusMessage(`Updated ${field === "commitment" ? "commitment" : "dispatch"} for part ${partNo}`);
+      }
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : "Could not save change.");
+      return;
+    }
+    // Refresh dashboard numbers without touching the rows you are editing
+    try {
+      const data = await fetchAnalytics({
+        snapshotId: selectedSource,
+        customer: selectedCustomer,
+        month: selectedMonth || undefined,
+        target: targetPercent,
+      });
+      setAnalytics(data);
+    } catch {
+      // ignore, the next refresh will catch up
+    }
+  }
+
+  function openEditUser(u: PortalUserInfo) {
+    setEditUser(u);
+    setEditName(u.name || "");
+    setEditRole(u.role === "admin" ? "admin" : "planner");
+    setEditPassword("");
+    setEditActive(u.isActive !== false);
+  }
+
+  async function saveEditUser() {
+    if (!editUser) return;
+    const payload: Parameters<typeof updateUser>[1] = {};
+    if (editName.trim() !== (editUser.name || "")) payload.name = editName.trim();
+    if (editRole !== editUser.role) payload.role = editRole;
+    if (editPassword) payload.password = editPassword;
+    if ((editUser.isActive !== false) !== editActive) payload.isActive = editActive;
+    if (Object.keys(payload).length === 0) {
+      setEditUser(null);
+      return;
+    }
+    if (payload.password && payload.password.length < 6) {
+      setError("Password must be at least 6 characters.");
+      return;
+    }
+    setEditSaving(true);
+    try {
+      await updateUser(editUser.id, payload);
+      setStatusMessage(`Updated user ${editUser.username}`);
+      setEditUser(null);
+      await loadAdminUsers();
+      await loadAuditDashboard();
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : "Could not update user.");
+    } finally {
+      setEditSaving(false);
+    }
+  }
+
+  async function unlockUser(u: PortalUserInfo) {
+    try {
+      await updateUser(u.id, { unlock: true });
+      setStatusMessage(`Unlocked ${u.username}`);
+      await loadAdminUsers();
+      await loadAuditDashboard();
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : "Could not unlock user.");
+    }
+  }
 
   async function handleDeleteRow(rowId: number, partNo: string) {
     if (!window.confirm(`Delete schedule row for part "${partNo}"?`)) return;
@@ -1501,8 +1887,12 @@ const analysisAvailableMonths = useMemo(() => {
   const m2 = shiftMonthKey(m1, 1);
   const m3 = shiftMonthKey(m1, 2);
 
+  const auditScopeActive = auditScope.user !== null || auditScope.action !== null;
+
   const visibleAuditLogs = useMemo(() => {
-    const q = auditSearch.trim().toLowerCase();
+    const tokens = auditScopeActive
+      ? []
+      : auditSearch.trim().toLowerCase().split(/\s+/).filter(Boolean);
     return auditLogs.filter((l) => {
       if (inspectSession) {
         if (l.username !== inspectSession.username) return false;
@@ -1514,11 +1904,57 @@ const analysisAvailableMonths = useMemo(() => {
             : new Date(inspectSession.lastActiveAt).getTime() + 5000;
         if (t < start || t > end) return false;
       }
+      if (auditScope.user !== null && l.username !== auditScope.user) return false;
+      if (auditScope.action !== null && l.action !== auditScope.action) return false;
       if (auditCategory !== "all" && l.category.toLowerCase() !== auditCategory) return false;
-      if (!q) return true;
-      return `${l.username} ${l.action} ${l.summary}`.toLowerCase().includes(q);
+      if (tokens.length === 0) return true;
+      const hay = `${l.username} ${l.role} ${l.category} ${l.action} ${humanizeAction(l.action)} ${l.summary}`.toLowerCase();
+      return tokens.every((t) => hay.includes(t));
     });
-  }, [auditLogs, auditCategory, auditSearch, inspectSession]);
+  }, [auditLogs, auditCategory, auditSearch, auditScope, auditScopeActive, inspectSession]);
+
+  // Options for the Logs search dropdown
+  const auditMenuData = useMemo(() => {
+    const tokens = auditScopeActive
+      ? []
+      : auditSearch.trim().toLowerCase().split(/\s+/).filter(Boolean);
+    const match = (h: string) => tokens.length === 0 || tokens.every((t) => h.toLowerCase().includes(t));
+
+    // Users are listed for the chosen activity, activities for the chosen user
+    const forUsers = auditScope.action !== null ? auditLogs.filter((l) => l.action === auditScope.action) : auditLogs;
+    const forActions = auditScope.user !== null ? auditLogs.filter((l) => l.username === auditScope.user) : auditLogs;
+
+    const userMap = new Map<string, { username: string; role: string; count: number }>();
+    for (const l of forUsers) {
+      const u = userMap.get(l.username) || { username: l.username, role: l.role, count: 0 };
+      u.count += 1;
+      userMap.set(l.username, u);
+    }
+    const actionMap = new Map<string, { action: string; category: string; count: number }>();
+    for (const l of forActions) {
+      const a = actionMap.get(l.action) || { action: l.action, category: l.category, count: 0 };
+      a.count += 1;
+      actionMap.set(l.action, a);
+    }
+
+    return {
+      total: auditLogs.length,
+      users: [...userMap.values()]
+        .filter((u) => match(`${u.username} ${u.role}`))
+        .sort((a, b) => b.count - a.count || a.username.localeCompare(b.username)),
+      actions: [...actionMap.values()]
+        .filter((a) => match(`${a.action} ${humanizeAction(a.action)} ${a.category}`))
+        .sort((a, b) => b.count - a.count || a.action.localeCompare(b.action)),
+    };
+  }, [auditLogs, auditScope, auditScopeActive, auditSearch]);
+
+  function pickAuditScope(next: AuditScope) {
+    setAuditScope(next);
+    setAuditSearch(next.user === null && next.action === null ? "" : auditScopeText(next));
+    setAuditDropdownOpen(false);
+    setAuditActiveIdx(-1);
+  }
+
     function downloadTemplate() {
     const now = new Date();
     const startKey = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}`;
@@ -1566,6 +2002,33 @@ const analysisAvailableMonths = useMemo(() => {
     URL.revokeObjectURL(url);
   }
 
+  useEffect(() => {
+    const handleOutside = (e: MouseEvent) => {
+      if (auditDropdownRef.current && !auditDropdownRef.current.contains(e.target as Node)) {
+        setAuditDropdownOpen(false);
+      }
+    };
+    document.addEventListener("mousedown", handleOutside);
+    return () => document.removeEventListener("mousedown", handleOutside);
+  }, []);
+
+  useEffect(() => {
+    const root = auditDropdownRef.current;
+    if (!root) return;
+    root.querySelectorAll<HTMLButtonElement>("[data-audit-menu] button").forEach((el, i) => {
+      if (i === auditActiveIdx) {
+        el.style.backgroundColor = "#bfdbfe";
+        el.style.boxShadow = "inset 4px 0 0 #2563eb";
+        el.style.fontWeight = "700";
+        el.scrollIntoView({ block: "nearest" });
+      } else {
+        el.style.backgroundColor = "";
+        el.style.boxShadow = "";
+        el.style.fontWeight = "";
+      }
+    });
+  }, [auditActiveIdx, auditDropdownOpen, auditMenuData]);
+
   // Highlight the arrow-selected suggestion in the scope dropdown
   useEffect(() => {
     const root = scopeDropdownRef.current;
@@ -1602,6 +2065,7 @@ const analysisAvailableMonths = useMemo(() => {
     setLineSortKey("fillRate");
     setLineSortDir("desc");
     setMatrixMetric("fill");
+    setExpandedCompanies(new Set());
     // Records
     setRecordsSearch("");
     setRecordsCustomer("ALL");
@@ -1619,6 +2083,9 @@ const analysisAvailableMonths = useMemo(() => {
     // Logs
     setAuditView("logs");
     setAuditCategory("all");
+    setAuditScope({ user: null, action: null });
+    setAuditDropdownOpen(false);
+    setAuditActiveIdx(-1);
     setAuditSearch("");
     setInspectSession(null);
     // Data filters: latest sheet, all customers, default month, 80% target
@@ -1650,12 +2117,17 @@ const analysisAvailableMonths = useMemo(() => {
       const isAdmin = String(currentUser?.role || "").toLowerCase() === "admin";
 
       // Esc works everywhere, even while typing
+      if (e.key === "Escape" && editUser && !showShortcuts) {
+        if (!editSaving) setEditUser(null);
+        return;
+      }
       if (e.key === "Escape") {
         if (showShortcuts) {
           setShowShortcuts(false);
           return;
         }
         setScopeDropdownOpen(false);
+        setAuditDropdownOpen(false);
         const kind = el?.getAttribute?.("data-shortcut-search");
         if (kind === "scope") {
           setAnalysisScope({ type: "all" });
@@ -1666,6 +2138,7 @@ const analysisAvailableMonths = useMemo(() => {
           setRecordsSearch("");
         } else if (kind === "audit") {
           setAuditSearch("");
+          setAuditScope({ user: null, action: null });
         }
         if (isTyping) el?.blur();
         return;
@@ -1678,7 +2151,7 @@ const analysisAvailableMonths = useMemo(() => {
         setShowShortcuts((p) => !p);
         return;
       }
-      if (showShortcuts) return;
+      if (showShortcuts || editUser) return;
 
       // Digits: tabs (plain) and part filters (Shift, Analysis only)
       const digitMatch = /^Digit([1-9])$/.exec(e.code);
@@ -1882,6 +2355,121 @@ const analysisAvailableMonths = useMemo(() => {
               ))}
             </div>
           </div>
+        </div>
+      )}
+
+      {/* EDIT USER MODAL */}
+      {editUser && (
+        <div
+          className="fixed inset-0 z-[300] flex items-center justify-center bg-slate-900/50 p-4"
+          onClick={() => !editSaving && setEditUser(null)}
+        >
+          <form
+            onClick={(e) => e.stopPropagation()}
+            onSubmit={(e) => {
+              e.preventDefault();
+              saveEditUser();
+            }}
+            className="w-full max-w-md space-y-4 rounded-2xl border border-slate-200 bg-white p-6 text-xs shadow-2xl"
+          >
+            <div>
+              <h2 className="text-lg font-bold text-[#123b63]">Edit user</h2>
+              <p className="text-slate-500">
+                Username: <span className="font-mono font-semibold text-slate-700">{editUser.username}</span>
+              </p>
+            </div>
+
+            {editUser.locked && (
+              <div className="flex items-center justify-between gap-3 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-amber-900">
+                <span>This account is locked after too many failed sign-ins.</span>
+                <button
+                  type="button"
+                  onClick={async () => {
+                    await unlockUser(editUser);
+                    setEditUser(null);
+                  }}
+                  className="shrink-0 rounded border border-amber-300 bg-white px-2.5 py-1 font-semibold hover:bg-amber-100"
+                >
+                  Unlock
+                </button>
+              </div>
+            )}
+
+            <label className="flex flex-col gap-1 font-semibold">
+              Full name
+              <input
+                value={editName}
+                onChange={(e) => setEditName(e.target.value)}
+                className="rounded border border-slate-300 px-2.5 py-2 font-normal focus:border-blue-500 focus:ring-2 focus:ring-blue-500/15 focus:outline-none"
+              />
+            </label>
+
+            <label className="flex flex-col gap-1 font-semibold">
+              Role
+              <select
+                value={editRole}
+                disabled={editUser.id === currentUser?.id}
+                onChange={(e) => setEditRole(e.target.value as "planner" | "admin")}
+                className="rounded border border-slate-300 px-2.5 py-2 font-normal focus:border-blue-500 focus:ring-2 focus:ring-blue-500/15 focus:outline-none disabled:bg-slate-100 disabled:text-slate-400"
+              >
+                <option value="planner">Planner</option>
+                <option value="admin">Admin</option>
+              </select>
+              {editUser.id === currentUser?.id && (
+                <span className="font-normal text-slate-400">You cannot change your own role.</span>
+              )}
+            </label>
+
+            <label className="flex flex-col gap-1 font-semibold">
+              New password
+              <input
+                type="password"
+                autoComplete="new-password"
+                value={editPassword}
+                onChange={(e) => setEditPassword(e.target.value)}
+                placeholder="Leave blank to keep the current password"
+                className="rounded border border-slate-300 px-2.5 py-2 font-normal focus:border-blue-500 focus:ring-2 focus:ring-blue-500/15 focus:outline-none"
+              />
+              <span className="font-normal text-slate-400">
+                Min 6 characters. Resetting signs the user out of their other sessions.
+              </span>
+            </label>
+
+            <label
+              className={`flex items-center gap-2 font-semibold ${editUser.id === currentUser?.id ? "opacity-50" : "cursor-pointer"}`}
+            >
+              <input
+                type="checkbox"
+                checked={editActive}
+                disabled={editUser.id === currentUser?.id}
+                onChange={(e) => setEditActive(e.target.checked)}
+              />
+              Account active (can sign in)
+            </label>
+            {!editActive && (
+              <p className="rounded bg-slate-100 px-3 py-2 text-slate-600">
+                Saving will disable this account and sign the user out immediately.
+              </p>
+            )}
+
+            <div className="flex justify-end gap-2 pt-1">
+              <button
+                type="button"
+                disabled={editSaving}
+                onClick={() => setEditUser(null)}
+                className="rounded-md border border-slate-300 bg-white px-3.5 py-2 font-semibold hover:bg-slate-50"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={editSaving}
+                className="rounded-md bg-[#123b63] px-4 py-2 font-semibold text-white hover:bg-[#0c2844] disabled:opacity-60"
+              >
+                {editSaving ? "Saving..." : "Save changes"}
+              </button>
+            </div>
+          </form>
         </div>
       )}
 
@@ -2143,6 +2731,142 @@ const analysisAvailableMonths = useMemo(() => {
                 {renderTrendChart(undefined, "6")}
               </div>
 
+              {/* Company × Month Fill Heatmap */}
+              <div className="ifb-panel">
+                <div className="mb-3 flex flex-wrap items-start justify-between gap-3">
+                  <div>
+                    <h3 className="text-base font-bold">Company Fill Rate by Month</h3>
+                    <p className="text-xs text-slate-500">
+                      Dispatched ÷ commitment per company, {companyMonthHeatmap.fyLabel || "this financial year"}. Small arrows show the change in points vs the previous month. Click a month to switch the dashboard to it.
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-3 text-[11px] text-slate-600">
+                    <span className="inline-flex items-center gap-1.5"><i className="inline-block h-2.5 w-2.5 rounded-sm bg-emerald-200" /> ≥ {targetPercent}%</span>
+                    <span className="inline-flex items-center gap-1.5"><i className="inline-block h-2.5 w-2.5 rounded-sm bg-amber-200" /> within 10 pts</span>
+                    <span className="inline-flex items-center gap-1.5"><i className="inline-block h-2.5 w-2.5 rounded-sm bg-red-200" /> below</span>
+                    <span className="inline-flex items-center gap-1.5"><i className="inline-block h-2.5 w-2.5 rounded-sm bg-sky-100" /> shipped, no plan</span>
+                  </div>
+                </div>
+
+                {companyMonthHeatmap.months.length === 0 ? (
+                  <div className="rounded-lg border border-dashed border-slate-300 px-4 py-6 text-center text-xs text-slate-500">
+                    No dispatch data found for this financial year yet.
+                  </div>
+                ) : (
+                  <div className="max-h-[420px] overflow-auto rounded-lg border border-slate-200">
+                    <table className="w-full border-separate border-spacing-0 text-center text-xs">
+                      <thead>
+                        <tr className="text-[11px] uppercase text-slate-500">
+                          <th className="sticky top-0 left-0 z-30 border-b border-slate-200 bg-slate-50 px-3 py-2.5 text-left">
+                            Company
+                          </th>
+                          {companyMonthHeatmap.months.map((mk) => (
+                            <th
+                              key={mk}
+                              onClick={() => mk !== selectedMonth && refreshData({ preferredMonth: mk })}
+                              title={`Switch dashboard to ${formatShortMonth(mk)}`}
+                              className={`sticky top-0 z-20 cursor-pointer whitespace-nowrap border-b px-3 py-2.5 hover:text-slate-900 ${
+                                mk === selectedMonth
+                                  ? "border-b-2 border-sky-600 bg-sky-50 font-bold text-[#123b63]"
+                                  : "border-slate-200 bg-slate-50"
+                              }`}
+                            >
+                              {formatQuoteMonth(mk)}
+                            </th>
+                          ))}
+                          <th className="sticky top-0 z-20 whitespace-nowrap border-b border-l border-slate-200 bg-slate-100 px-3 py-2.5">
+                            FY YTD
+                          </th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {companyMonthHeatmap.companies.map((co) => {
+                          const y = companyMonthHeatmap.ytd.get(co);
+                          const isMine = selectedCustomer !== "ALL" && getCompany(selectedCustomer) === co;
+                          return (
+                            <tr key={co}>
+                              <td
+                                className={`sticky left-0 z-10 whitespace-nowrap border-b border-slate-100 px-3 py-2 text-left font-bold text-slate-900 ${
+                                  isMine ? "bg-sky-50" : "bg-white"
+                                }`}
+                              >
+                                {co}
+                              </td>
+                              {companyMonthHeatmap.months.map((mk, idx) => {
+                                const c = companyMonthHeatmap.cells.get(`${co}||${mk}`);
+                                const fill = c && c.commitment > 0 ? (c.dispatched / c.commitment) * 100 : null;
+                                const prevCell = idx > 0 ? companyMonthHeatmap.cells.get(`${co}||${companyMonthHeatmap.months[idx - 1]}`) : undefined;
+                                const prevFill = prevCell && prevCell.commitment > 0 ? (prevCell.dispatched / prevCell.commitment) * 100 : null;
+                                const delta = fill !== null && prevFill !== null ? fill - prevFill : null;
+                                return (
+                                  <td
+                                    key={mk}
+                                    title={
+                                      c
+                                        ? `${co} · ${formatQuoteMonth(mk)}\nCommitment ${formatNumber(c.commitment)}\nDispatched ${formatNumber(c.dispatched)}`
+                                        : ""
+                                    }
+                                    className={`border-b border-l border-white px-3 py-2 ${matrixTone(c?.commitment ?? 0, c?.dispatched ?? 0)} ${
+                                      mk === selectedMonth ? "ring-2 ring-inset ring-sky-500/60" : ""
+                                    }`}
+                                  >
+                                    {!c ? (
+                                      <span>–</span>
+                                    ) : c.commitment <= 0 ? (
+                                      <div className="font-bold">No plan</div>
+                                    ) : (
+                                      <>
+                                        <div className="font-bold">{fill!.toFixed(1)}%</div>
+                                        {delta !== null && Math.abs(delta) >= 0.05 && (
+                                          <div className={`text-[10px] font-semibold ${delta > 0 ? "text-emerald-700" : "text-red-700"}`}>
+                                            {delta > 0 ? "▲" : "▼"} {Math.abs(delta).toFixed(1)}
+                                          </div>
+                                        )}
+                                      </>
+                                    )}
+                                  </td>
+                                );
+                              })}
+                              <td
+                                title={y ? `Commitment ${formatNumber(y.commitment)}\nDispatched ${formatNumber(y.dispatched)}` : ""}
+                                className={`border-b border-l border-slate-200 px-3 py-2 font-bold ${matrixTone(y?.commitment ?? 0, y?.dispatched ?? 0)}`}
+                              >
+                                {y && y.commitment > 0 ? `${((y.dispatched / y.commitment) * 100).toFixed(1)}%` : "–"}
+                              </td>
+                            </tr>
+                          );
+                        })}
+
+                        <tr className="font-bold">
+                          <td className="sticky left-0 z-10 border-t border-slate-200 bg-slate-100 px-3 py-2 text-left">All companies</td>
+                          {companyMonthHeatmap.months.map((mk) => {
+                            const t = companyMonthHeatmap.colTot.get(mk);
+                            return (
+                              <td
+                                key={mk}
+                                className={`border-t border-l border-white px-3 py-2 ${matrixTone(t?.commitment ?? 0, t?.dispatched ?? 0)}`}
+                              >
+                                {t && t.commitment > 0 ? `${((t.dispatched / t.commitment) * 100).toFixed(1)}%` : "–"}
+                              </td>
+                            );
+                          })}
+                          <td
+                            className={`border-t border-l border-slate-200 px-3 py-2 ${matrixTone(
+                              companyMonthHeatmap.ytdTotal.commitment,
+                              companyMonthHeatmap.ytdTotal.dispatched
+                            )}`}
+                          >
+                            {companyMonthHeatmap.ytdTotal.commitment > 0
+                              ? `${((companyMonthHeatmap.ytdTotal.dispatched / companyMonthHeatmap.ytdTotal.commitment) * 100).toFixed(1)}%`
+                              : "–"}
+                          </td>
+                        </tr>
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </div>
+
               {/* Top Shortfall Parts */}
               <div className="ifb-panel">
                 <h3 className="text-base font-bold">Top Shortfall Parts</h3>
@@ -2208,9 +2932,13 @@ const analysisAvailableMonths = useMemo(() => {
                     <input
                       type="text"
                       value={analysisScopeText}
-                      onFocus={() => {
+                      onFocus={(e) => {
                         setScopeDropdownOpen(true);
                         setScopeActiveIdx(-1);
+                        if (analysisScope.type !== "all") e.currentTarget.select();
+                      }}
+                      onMouseUp={(e) => {
+                        if (analysisScope.type !== "all") e.preventDefault();
                       }}
                       onClick={() => setScopeDropdownOpen(true)}
                       onChange={(e) => {
@@ -2261,22 +2989,56 @@ const analysisAvailableMonths = useMemo(() => {
                   </div>
 
                   {scopeDropdownOpen && (
-                    <div data-scope-menu className="absolute top-full left-0 right-0 z-50 mt-1 max-h-80 overflow-y-auto rounded-lg border border-slate-200 bg-white shadow-xl">
+                    <div
+                      data-scope-menu
+                      className="absolute top-full left-0 right-0 z-50 mt-1 max-h-80 overflow-y-auto rounded-lg border border-slate-200 bg-white shadow-xl"
+                    >
                       <div className="border-b border-slate-100 px-3 py-1.5 text-[10px] font-bold uppercase tracking-wider text-slate-400">
-                        RESET / ALL
+                        {analysisScope.type === "all" ? "RESET / ALL" : "BACK"}
                       </div>
                       <button
                         type="button"
-                        onClick={() => {
-                          setAnalysisScope({ type: "all" });
-                          setAnalysisScopeText("");
-                          setScopeDropdownOpen(false);
-                        }}
+                        onClick={() => pickScope({ type: "all" }, "")}
                         className="flex w-full items-center justify-between px-3 py-2 text-left text-xs font-medium text-slate-800 hover:bg-blue-50"
                       >
-                        <span>All Customers &amp; All Parts</span>
+                        <span>{analysisScope.type === "all" ? "All Companies & All Parts" : "← All Companies & All Parts"}</span>
                         <span className="text-[11px] text-slate-400">{scopeMenuData.totalParts} parts</span>
                       </button>
+
+                      {(analysisScope.type === "plant" || analysisScope.type === "part") && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            pickScope(
+                              { type: "company", company: analysisScope.company, label: analysisScope.company },
+                              analysisScope.company
+                            )
+                          }
+                          className="flex w-full items-center justify-between px-3 py-2 text-left text-xs font-medium text-slate-800 hover:bg-blue-50"
+                        >
+                          <span>← All {analysisScope.company} plants &amp; parts</span>
+                        </button>
+                      )}
+
+                      {analysisScope.type === "part" && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            pickScope(
+                              {
+                                type: "plant",
+                                company: analysisScope.company,
+                                customer: analysisScope.customer,
+                                label: analysisScope.customer,
+                              },
+                              analysisScope.customer
+                            )
+                          }
+                          className="flex w-full items-center justify-between px-3 py-2 text-left text-xs font-medium text-slate-800 hover:bg-blue-50"
+                        >
+                          <span>← All parts of {analysisScope.customer}</span>
+                        </button>
+                      )}
 
                       {scopeMenuData.lines.length > 0 && (
                         <>
@@ -2287,15 +3049,18 @@ const analysisAvailableMonths = useMemo(() => {
                             <button
                               key={ln.line}
                               type="button"
-                              onClick={() => {
-                                const label = `All companies · ${ln.line}`;
-                                setAnalysisScope({ type: "line", line: ln.line, label });
-                                setAnalysisScopeText(label);
-                                setScopeDropdownOpen(false);
-                              }}
+                              onClick={() =>
+                                pickScope(
+                                  { type: "line", line: ln.line, label: `All companies · ${ln.line}` },
+                                  `All companies · ${ln.line}`
+                                )
+                              }
                               className="flex w-full items-center justify-between px-3 py-2 text-left text-xs font-medium text-slate-800 hover:bg-blue-50"
                             >
-                              <span>All companies · {ln.line}</span>
+                              <span>
+                                {analysisScope.type === "line" && analysisScope.line === ln.line ? "✓ " : ""}
+                                All companies · {ln.line}
+                              </span>
                               <span className="text-[11px] text-slate-400">
                                 {ln.companies} companies · {ln.parts} parts
                               </span>
@@ -2304,64 +3069,115 @@ const analysisAvailableMonths = useMemo(() => {
                         </>
                       )}
 
-                      {scopeMenuData.customers.length > 0 && (
+                      {scopeMenuData.companies.length > 0 && (
                         <>
                           <div className="border-y border-slate-100 bg-slate-50 px-3 py-1.5 text-[10px] font-bold uppercase tracking-wider text-slate-500">
-                            CUSTOMERS
+                            COMPANIES
                           </div>
-                          {scopeMenuData.customers.map((c) => (
+                          {scopeMenuData.companies.map((c) => (
                             <button
-                              key={c.customer}
+                              key={c.company}
                               type="button"
-                              onClick={() => {
-                                setAnalysisScope({ type: "customer", customer: c.customer, label: c.customer });
-                                setAnalysisScopeText(c.customer);
-                                setScopeDropdownOpen(false);
-                              }}
+                              onClick={() => pickScope({ type: "company", company: c.company, label: c.company }, c.company)}
                               className="flex w-full items-center justify-between px-3 py-2 text-left text-xs font-medium text-slate-800 hover:bg-blue-50"
                             >
-                              <span>{c.customer}</span>
-                              <span className="text-[11px] text-slate-400">{c.parts} parts</span>
+                              <span>{c.company}</span>
+                              <span className="text-[11px] text-slate-400">
+                                {c.plants} {c.plants === 1 ? "plant" : "plants"} · {c.parts} parts
+                              </span>
                             </button>
                           ))}
+                        </>
+                      )}
+
+                      {scopeMenuData.plants.length > 0 && (
+                        <>
+                          <div className="border-y border-slate-100 bg-slate-50 px-3 py-1.5 text-[10px] font-bold uppercase tracking-wider text-slate-500">
+                            {analysisScope.type === "all" || analysisScope.type === "line"
+                              ? "PLANTS"
+                              : `PLANTS OF ${analysisScope.company.toUpperCase()}`}
+                          </div>
+                          {scopeMenuData.plants.map((pl) => {
+                            const isCurrent =
+                              (analysisScope.type === "plant" || analysisScope.type === "part") &&
+                              analysisScope.customer === pl.customer;
+                            return (
+                              <button
+                                key={`${pl.company}-${pl.customer}`}
+                                type="button"
+                                onClick={() =>
+                                  pickScope(
+                                    { type: "plant", company: pl.company, customer: pl.customer, label: pl.customer },
+                                    pl.customer
+                                  )
+                                }
+                                className="flex w-full items-center justify-between px-3 py-2 text-left text-xs font-medium text-slate-800 hover:bg-blue-50"
+                              >
+                                <span>
+                                  {isCurrent ? "✓ " : ""}
+                                  {pl.customer}
+                                </span>
+                                <span className="text-[11px] text-slate-400">{pl.parts} parts</span>
+                              </button>
+                            );
+                          })}
                         </>
                       )}
 
                       {scopeMenuData.parts.length > 0 && (
                         <>
                           <div className="border-y border-slate-100 bg-slate-50 px-3 py-1.5 text-[10px] font-bold uppercase tracking-wider text-slate-500">
-                            PARTS ({scopeMenuData.parts.length})
+                            {analysisScope.type === "company" || analysisScope.type === "plant" || analysisScope.type === "part"
+                              ? `PARTS OF ${analysisScope.company.toUpperCase()} (${scopeMenuData.parts.length})`
+                              : `PARTS (${scopeMenuData.parts.length})`}
                           </div>
-                          {scopeMenuData.parts.slice(0, 60).map((p) => (
-                            <button
-                              key={`${p.customer}-${p.partNo}`}
-                              type="button"
-                              onClick={() => {
-                                const label = `${p.customer} · ${p.partNo}`;
-                                setAnalysisScope({
-                                  type: "part",
-                                  customer: p.customer,
-                                  partNo: p.partNo,
-                                  line: p.line,
-                                  label,
-                                });
-                                setAnalysisScopeText(label);
-                                setScopeDropdownOpen(false);
-                              }}
-                              className="flex w-full items-center justify-between gap-2 px-3 py-2 text-left text-xs hover:bg-blue-50"
-                            >
-                              <div className="min-w-0">
-                                <span className="font-mono font-bold text-slate-900">{p.partNo}</span>
-                                <span className="ml-2 font-medium text-slate-700">{p.customer}</span>
-                                {p.description && (
-                                  <div className="truncate text-[11px] font-normal text-slate-400">{p.description}</div>
-                                )}
-                              </div>
-                              <span className="shrink-0 text-[11px] font-normal text-slate-400">{p.line}</span>
-                            </button>
-                          ))}
+                          {scopeMenuData.parts.slice(0, 60).map((p) => {
+                            const isCurrent =
+                              analysisScope.type === "part" &&
+                              analysisScope.customer === p.customer &&
+                              analysisScope.partNo === p.partNo;
+                            return (
+                              <button
+                                key={`${p.customer}-${p.partNo}`}
+                                type="button"
+                                onClick={() =>
+                                  pickScope(
+                                    {
+                                      type: "part",
+                                      company: p.company,
+                                      customer: p.customer,
+                                      partNo: p.partNo,
+                                      line: p.line,
+                                      label: `${p.customer} · ${p.partNo}`,
+                                    },
+                                    `${p.customer} · ${p.partNo}`
+                                  )
+                                }
+                                className="flex w-full items-center justify-between gap-2 px-3 py-2 text-left text-xs hover:bg-blue-50"
+                              >
+                                <div className="min-w-0">
+                                  <span className="font-mono font-bold text-slate-900">
+                                    {isCurrent ? "✓ " : ""}
+                                    {p.partNo}
+                                  </span>
+                                  <span className="ml-2 font-medium text-slate-700">{p.customer}</span>
+                                  {p.description && (
+                                    <div className="truncate text-[11px] font-normal text-slate-400">{p.description}</div>
+                                  )}
+                                </div>
+                                <span className="shrink-0 text-[11px] font-normal text-slate-400">{p.line}</span>
+                              </button>
+                            );
+                          })}
                         </>
                       )}
+
+                      {scopeMenuData.lines.length === 0 &&
+                        scopeMenuData.companies.length === 0 &&
+                        scopeMenuData.plants.length === 0 &&
+                        scopeMenuData.parts.length === 0 && (
+                          <div className="px-3 py-4 text-center text-xs text-slate-400">No matches</div>
+                        )}
                     </div>
                   )}
                 </div>
@@ -2528,7 +3344,24 @@ const analysisAvailableMonths = useMemo(() => {
                   <span className="inline-flex items-center gap-1.5"><i className="inline-block h-2.5 w-2.5 rounded-sm bg-emerald-200" /> ≥ {targetPercent}%</span>
                   <span className="inline-flex items-center gap-1.5"><i className="inline-block h-2.5 w-2.5 rounded-sm bg-amber-200" /> within 10 pts of target</span>
                   <span className="inline-flex items-center gap-1.5"><i className="inline-block h-2.5 w-2.5 rounded-sm bg-red-200" /> below</span>
-                  <span className="inline-flex items-center gap-1.5"><i className="inline-block h-2.5 w-2.5 rounded-sm bg-sky-100" /> shipped with no plan</span>
+                  {(() => {
+                    const expandableCompanies = companyLineMatrix.companies.filter(
+                      (co) => (companyLineMatrix.companyPlants.get(co)?.length || 0) > 1
+                    );
+                    if (expandableCompanies.length === 0) return null;
+                    const allExpanded = expandableCompanies.every((co) => expandedCompanies.has(co));
+                    return (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setExpandedCompanies(allExpanded ? new Set() : new Set(expandableCompanies))
+                        }
+                        className="ml-auto rounded border border-slate-300 bg-white px-2.5 py-0.5 font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
+                      >
+                        {allExpanded ? "▲ Collapse all" : "▼ Expand all"}
+                      </button>
+                    );
+                  })()}
                 </div>
 
                 <div className="max-h-[480px] overflow-auto rounded-lg border border-slate-200">
@@ -2551,31 +3384,78 @@ const analysisAvailableMonths = useMemo(() => {
                     <tbody>
                       {companyLineMatrix.companies.map((co) => {
                         const tot = companyLineMatrix.rowTot.get(co);
+                        const plants = companyLineMatrix.companyPlants.get(co) || [];
+                        const expandable = plants.length > 1;
+                        const open = expandable && expandedCompanies.has(co);
                         return (
-                          <tr key={co}>
-                            <td className="sticky left-0 z-10 whitespace-nowrap border-b border-slate-100 bg-white px-3 py-2 text-left font-bold text-slate-900">
-                              {co}
-                            </td>
-                            {companyLineMatrix.lines.map((ln) => {
-                              const c = companyLineMatrix.cells.get(`${co}||${ln}`);
-                              return (
-                                <td
-                                  key={ln}
-                                  title={
-                                    c
-                                      ? `${co} · ${ln}\nCommitment ${formatNumber(c.commitment)}\nDispatched ${formatNumber(c.dispatched)}`
-                                      : ""
-                                  }
-                                  className={`border-b border-l border-white px-3 py-2 ${matrixTone(c?.commitment ?? 0, c?.dispatched ?? 0)}`}
-                                >
-                                  {renderMatrixValue(c)}
-                                </td>
-                              );
-                            })}
-                            <td className={`border-b border-l border-slate-200 px-3 py-2 ${matrixTone(tot?.commitment ?? 0, tot?.dispatched ?? 0)}`}>
-                              {renderMatrixValue(tot)}
-                            </td>
-                          </tr>
+                          <Fragment key={co}>
+                            <tr
+                              onClick={expandable ? () => toggleCompany(co) : undefined}
+                              className={expandable ? "cursor-pointer" : ""}
+                            >
+                              <td className="sticky left-0 z-10 whitespace-nowrap border-b border-slate-100 bg-white px-3 py-2 text-left font-bold text-slate-900">
+                                <span className="inline-block w-4 text-[10px] text-slate-400">
+                                  {expandable ? (open ? "▼" : "▶") : ""}
+                                </span>
+                                {co}
+                                {expandable && (
+                                  <span className="ml-1.5 text-[10px] font-medium text-slate-400">
+                                    {plants.length} plants
+                                  </span>
+                                )}
+                              </td>
+                              {companyLineMatrix.lines.map((ln) => {
+                                const c = companyLineMatrix.cells.get(`${co}||${ln}`);
+                                return (
+                                  <td
+                                    key={ln}
+                                    title={
+                                      c
+                                        ? `${co} · ${ln}\nCommitment ${formatNumber(c.commitment)}\nDispatched ${formatNumber(c.dispatched)}`
+                                        : ""
+                                    }
+                                    className={`border-b border-l border-white px-3 py-2 ${matrixTone(c?.commitment ?? 0, c?.dispatched ?? 0)}`}
+                                  >
+                                    {renderMatrixValue(c)}
+                                  </td>
+                                );
+                              })}
+                              <td className={`border-b border-l border-slate-200 px-3 py-2 ${matrixTone(tot?.commitment ?? 0, tot?.dispatched ?? 0)}`}>
+                                {renderMatrixValue(tot)}
+                              </td>
+                            </tr>
+
+                            {open &&
+                              plants.map((pl) => {
+                                const pTot = companyLineMatrix.plantTot.get(`${co}||${pl}`);
+                                return (
+                                  <tr key={`${co}||${pl}`} className="text-[11px]">
+                                    <td className="sticky left-0 z-10 whitespace-nowrap border-b border-slate-100 bg-slate-50 py-1.5 pr-3 pl-9 text-left font-medium text-slate-600">
+                                      {getPlantLabel(pl, co)}
+                                    </td>
+                                    {companyLineMatrix.lines.map((ln) => {
+                                      const c = companyLineMatrix.plantCells.get(`${co}||${pl}||${ln}`);
+                                      return (
+                                        <td
+                                          key={ln}
+                                          title={
+                                            c
+                                              ? `${pl} · ${ln}\nCommitment ${formatNumber(c.commitment)}\nDispatched ${formatNumber(c.dispatched)}`
+                                              : ""
+                                          }
+                                          className={`border-b border-l border-white px-3 py-1.5 ${matrixTone(c?.commitment ?? 0, c?.dispatched ?? 0)}`}
+                                        >
+                                          {renderMatrixValue(c)}
+                                        </td>
+                                      );
+                                    })}
+                                    <td className={`border-b border-l border-slate-200 px-3 py-1.5 ${matrixTone(pTot?.commitment ?? 0, pTot?.dispatched ?? 0)}`}>
+                                      {renderMatrixValue(pTot)}
+                                    </td>
+                                  </tr>
+                                );
+                              })}
+                          </Fragment>
                         );
                       })}
                       <tr className="font-bold">
@@ -2864,7 +3744,9 @@ const analysisAvailableMonths = useMemo(() => {
               <div className="mb-4 flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 pb-3">
                 <div>
                   <h2 className="text-lg font-bold">Master Production Schedule Records</h2>
-                  <p className="text-xs text-slate-500">Monthly Plan: {formatShortMonth(m1)} (FIRM) and (TENTATIVE 2 months)</p>
+                  <p className="text-xs text-slate-500">
+                    Monthly Plan: {formatShortMonth(m1)} (FIRM) and (TENTATIVE 2 months) · Click a commitment or dispatch value to edit it. Enter saves, Esc cancels, and every change is logged.
+                  </p>
                 </div>
                 <div className="flex gap-2">
                   <button type="button" onClick={exportRecordsToCSV} className="rounded-md border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold hover:bg-slate-50">
@@ -2938,7 +3820,7 @@ const analysisAvailableMonths = useMemo(() => {
                       <th colSpan={showAllColumns ? 8 : 4} className="bg-slate-100 py-1.5 text-slate-700">PART &amp; CUSTOMER INFORMATION</th>
                       <th className="bg-sky-100 py-1.5 text-sky-800">FIRM</th>
                       <th colSpan={2} className="bg-yellow-100 py-1.5 text-yellow-800">TENTATIVE QTY</th>
-                      <th colSpan={3} className="bg-slate-100 py-1.5 text-slate-700">PERFORMANCE &amp; STATUS</th>
+                      <th colSpan={4} className="bg-slate-100 py-1.5 text-slate-700">PERFORMANCE &amp; STATUS</th>
                     </tr>
                     <tr className="border-b border-slate-200 text-[11px] uppercase text-slate-500 bg-slate-50">
                       {showAllColumns && <th className="py-2 px-2">Sl No</th>}
@@ -2952,7 +3834,8 @@ const analysisAvailableMonths = useMemo(() => {
                       <th className="py-2 px-2 text-right">{formatShortMonth(m1)}</th>
                       <th className="py-2 px-2 text-right bg-yellow-50 text-yellow-800">{formatShortMonth(m2)}</th>
                       <th className="py-2 px-2 text-right bg-yellow-50 text-yellow-800">{formatShortMonth(m3)}</th>
-                      <th className="py-2 px-2 text-right">Actual Dispatch</th>
+                      <th className="py-2 px-2 text-right text-blue-700">IFB Commitment ✎</th>
+                      <th className="py-2 px-2 text-right">Actual Dispatch ✎</th>
                       <th className="py-2 px-2 text-right">Backlog</th>
                       <th className="py-2 px-2 text-center">Actions</th>
                     </tr>
@@ -2963,6 +3846,9 @@ const analysisAvailableMonths = useMemo(() => {
                       const q2 = Number(r.monthlySchedules?.[m2] || 0);
                       const q3 = Number(r.monthlySchedules?.[m3] || 0);
                       const disp = Number(r.monthlyDispatches?.[m1] || 0);
+                      const commit1 = Object.prototype.hasOwnProperty.call(r.monthlyCommitments || {}, m1)
+                        ? Number(r.monthlyCommitments[m1] || 0)
+                        : q1;
                       return (
                         <tr key={r.id} className="hover:bg-slate-50/80 transition-colors">
                           {showAllColumns && <td className="py-2 px-2 text-slate-500">{r.serialNo}</td>}
@@ -2976,7 +3862,20 @@ const analysisAvailableMonths = useMemo(() => {
                           <td className="py-2 px-2 text-right">{formatNumber(q1)}</td>
                           <td className="py-2 px-2 text-right bg-yellow-50/50 text-yellow-800">{formatNumber(q2)}</td>
                           <td className="py-2 px-2 text-right bg-yellow-50/50 text-yellow-800">{formatNumber(q3)}</td>
-                          <td className="py-2 px-2 text-right">{formatNumber(disp)}</td>
+                          <td className="py-2 px-2 text-right">
+                            <EditableQty
+                              value={commit1}
+                              title="Click to edit IFB commitment"
+                              onSave={(v) => saveRowQty(r.id, m1, "commitment", v, r.partNo)}
+                            />
+                          </td>
+                          <td className="py-2 px-2 text-right">
+                            <EditableQty
+                              value={disp}
+                              title="Click to edit actual dispatch"
+                              onSave={(v) => saveRowQty(r.id, m1, "dispatched", v, r.partNo)}
+                            />
+                          </td>
                           <td className="py-2 px-2 text-right font-bold">{formatNumber(q1 - disp)}</td>
                           <td className="py-2 px-2 text-center">
                             <button
@@ -3234,27 +4133,82 @@ const analysisAvailableMonths = useMemo(() => {
                     <th className="py-2">Name</th>
                     <th className="py-2">Username</th>
                     <th className="py-2">Role</th>
+                    <th className="py-2">Status</th>
                     <th className="py-2 text-right">Actions</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">
-                  {usersList.map((u, i) => (
-                    <tr key={u.id} className="hover:bg-slate-50/80 transition-colors">
-                      <td className="py-2.5">{i + 1}</td>
-                      <td className="py-2.5 font-bold">{u.name}</td>
-                      <td className="py-2.5 font-mono">{u.username}</td>
-                      <td className="py-2.5"><span className="rounded-full bg-blue-50 px-2.5 py-0.5 font-semibold text-blue-700">{u.role}</span></td>
-                      <td className="py-2.5 text-right">
-                        {u.username === currentUser.username ? (
-                          <span className="text-slate-400">Current session</span>
-                        ) : (
-                          <button type="button" onClick={async () => { try { await deleteUser(u.id); await loadAdminUsers(); } catch (err: unknown) { setError(err instanceof Error ? err.message : "Delete failed."); } }} className="rounded border border-red-200 bg-red-50 px-2 py-1 text-red-700">
-                            🗑️
-                          </button>
-                        )}
-                      </td>
-                    </tr>
-                  ))}
+                  {usersList.map((u, i) => {
+                    const isSelf = u.id === currentUser.id;
+                    const disabled = u.isActive === false;
+                    return (
+                      <tr key={u.id} className={`transition-colors hover:bg-slate-50/80 ${disabled ? "opacity-60" : ""}`}>
+                        <td className="py-2.5">{i + 1}</td>
+                        <td className="py-2.5 font-bold">
+                          {u.name}
+                          {isSelf && (
+                            <span className="ml-1.5 rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-semibold text-slate-500">You</span>
+                          )}
+                        </td>
+                        <td className="py-2.5 font-mono">{u.username}</td>
+                        <td className="py-2.5"><span className="rounded-full bg-blue-50 px-2.5 py-0.5 font-semibold text-blue-700">{u.role}</span></td>
+                        <td className="py-2.5">
+                          {disabled ? (
+                            <span className="rounded-full bg-slate-200 px-2.5 py-0.5 font-semibold text-slate-600">Disabled</span>
+                          ) : u.locked ? (
+                            <span className="rounded-full bg-amber-100 px-2.5 py-0.5 font-semibold text-amber-800">
+                              Locked until {u.lockedUntil ? new Date(u.lockedUntil).toLocaleTimeString("en-IN", { hour: "2-digit", minute: "2-digit", hour12: true }) : "—"}
+                            </span>
+                          ) : (
+                            <span className="rounded-full bg-emerald-100 px-2.5 py-0.5 font-semibold text-emerald-700">Active</span>
+                          )}
+                          {!disabled && !u.locked && (u.failedAttempts || 0) > 0 && (
+                            <span className="ml-1.5 text-[10px] font-semibold text-amber-700">{u.failedAttempts} failed</span>
+                          )}
+                        </td>
+                        <td className="py-2.5 text-right">
+                          <div className="inline-flex gap-1.5">
+                            {u.locked && (
+                              <button
+                                type="button"
+                                title="Unlock account"
+                                onClick={() => unlockUser(u)}
+                                className="rounded border border-amber-200 bg-amber-50 px-2 py-1 text-amber-800 hover:bg-amber-100"
+                              >
+                                🔓
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              title="Edit user"
+                              onClick={() => openEditUser(u)}
+                              className="rounded border border-slate-200 px-2 py-1 hover:bg-slate-50"
+                            >
+                              ✏️
+                            </button>
+                            {!isSelf && (
+                              <button
+                                type="button"
+                                title="Delete user"
+                                onClick={async () => {
+                                  if (!window.confirm(`Delete user "${u.username}"?`)) return;
+                                  try {
+                                    await deleteUser(u.id);
+                                    await loadAdminUsers();
+                                  } catch (err: unknown) {
+                                    setError(err instanceof Error ? err.message : "Delete failed.");
+                                  }
+                                }}
+                                className="rounded border border-red-200 bg-red-50 px-2 py-1 text-red-700 hover:bg-red-100"
+                              >
+                                🗑️
+                              </button>
+                            )}
+                          </div>
+                        </td>
+                      </tr>
+                    );
+                  })}
                 </tbody>
               </table>
             </div>
@@ -3327,6 +4281,7 @@ const analysisAvailableMonths = useMemo(() => {
                         { key: "session", label: "Sessions" },
                         { key: "export", label: "Exports" },
                         { key: "admin", label: "Admin" },
+                        { key: "security", label: "Security" },
                       ].map((cat) => (
                         <button
                           key={cat.key}
@@ -3338,14 +4293,155 @@ const analysisAvailableMonths = useMemo(() => {
                         </button>
                       ))}
                     </div>
-                    <input
-                      type="text"
-                      value={auditSearch}
-                      onChange={(e) => setAuditSearch(e.target.value)}
-                      data-shortcut-search="audit"
-                      placeholder="Search user or event..."
-                      className="w-56 rounded-md border border-slate-300 px-3 py-1.5 text-xs transition focus:border-blue-500 focus:ring-2 focus:ring-blue-500/15 focus:outline-none"
-                    />
+                    <div ref={auditDropdownRef} className="relative w-72">
+                      <input
+                        type="text"
+                        value={auditSearch}
+                        onFocus={(e) => {
+                          setAuditDropdownOpen(true);
+                          setAuditActiveIdx(-1);
+                          if (auditScopeActive) e.currentTarget.select();
+                        }}
+                        onMouseUp={(e) => {
+                          if (auditScopeActive) e.preventDefault();
+                        }}
+                        onClick={() => setAuditDropdownOpen(true)}
+                        onChange={(e) => {
+                          setAuditScope({ user: null, action: null });
+                          setAuditSearch(e.target.value);
+                          setAuditDropdownOpen(true);
+                          setAuditActiveIdx(-1);
+                        }}
+                        onKeyDown={(e) => {
+                          const root = auditDropdownRef.current;
+                          if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+                            e.preventDefault();
+                            const down = e.key === "ArrowDown";
+                            if (!auditDropdownOpen) {
+                              setAuditDropdownOpen(true);
+                              setAuditActiveIdx(0);
+                              return;
+                            }
+                            const count = root?.querySelectorAll("[data-audit-menu] button").length ?? 0;
+                            if (count === 0) return;
+                            setAuditActiveIdx((i) => (down ? Math.min(i + 1, count - 1) : Math.max(i - 1, 0)));
+                          } else if (e.key === "Enter" && auditDropdownOpen) {
+                            if (auditActiveIdx >= 0) {
+                              const btn = root?.querySelectorAll<HTMLButtonElement>("[data-audit-menu] button")[auditActiveIdx];
+                              if (btn) {
+                                e.preventDefault();
+                                btn.click();
+                              }
+                            } else {
+                              setAuditDropdownOpen(false);
+                            }
+                          }
+                        }}
+                        data-shortcut-search="audit"
+                        placeholder="Search user or activity (e.g. failed login)..."
+                        className="w-full rounded-md border border-slate-300 py-1.5 pr-8 pl-3 text-xs transition focus:border-blue-500 focus:ring-2 focus:ring-blue-500/15 focus:outline-none"
+                      />
+                      {(auditSearch || auditScopeActive) && (
+                        <button
+                          type="button"
+                          title="Clear search"
+                          onClick={() => pickAuditScope({ user: null, action: null })}
+                          className="absolute top-1/2 right-2 -translate-y-1/2 rounded px-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700"
+                        >
+                          ✕
+                        </button>
+                      )}
+
+                      {auditDropdownOpen && (
+                        <div
+                          data-audit-menu
+                          className="absolute top-full right-0 z-50 mt-1 max-h-80 w-80 overflow-y-auto rounded-lg border border-slate-200 bg-white shadow-xl"
+                        >
+                          <div className="border-b border-slate-100 px-3 py-1.5 text-[10px] font-bold uppercase tracking-wider text-slate-400">
+                            {auditScopeActive ? "BACK" : "RESET / ALL"}
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => pickAuditScope({ user: null, action: null })}
+                            className="flex w-full items-center justify-between px-3 py-2 text-left text-xs font-medium text-slate-800 hover:bg-blue-50"
+                          >
+                            <span>{auditScopeActive ? "← All users & activity" : "All users & activity"}</span>
+                            <span className="text-[11px] text-slate-400">{auditMenuData.total} events</span>
+                          </button>
+
+                          {auditScope.user !== null && auditScope.action !== null && (
+                            <>
+                              <button
+                                type="button"
+                                onClick={() => pickAuditScope({ user: auditScope.user, action: null })}
+                                className="flex w-full items-center justify-between px-3 py-2 text-left text-xs font-medium text-slate-800 hover:bg-blue-50"
+                              >
+                                <span>← All activity of {auditScope.user}</span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => pickAuditScope({ user: null, action: auditScope.action })}
+                                className="flex w-full items-center justify-between px-3 py-2 text-left text-xs font-medium text-slate-800 hover:bg-blue-50"
+                              >
+                                <span>← {humanizeAction(auditScope.action)} by all users</span>
+                              </button>
+                            </>
+                          )}
+
+                          {auditMenuData.users.length > 0 && (
+                            <>
+                              <div className="border-y border-slate-100 bg-slate-50 px-3 py-1.5 text-[10px] font-bold uppercase tracking-wider text-slate-500">
+                                {auditScope.action !== null ? `USERS WHO DID "${humanizeAction(auditScope.action).toUpperCase()}"` : "USERS"}
+                              </div>
+                              {auditMenuData.users.map((u) => (
+                                <button
+                                  key={u.username}
+                                  type="button"
+                                  onClick={() => pickAuditScope({ user: u.username, action: auditScope.action })}
+                                  className="flex w-full items-center justify-between gap-2 px-3 py-2 text-left text-xs font-medium text-slate-800 hover:bg-blue-50"
+                                >
+                                  <span>
+                                    {auditScope.user === u.username ? "✓ " : ""}
+                                    {u.username}
+                                    <span className="ml-1.5 rounded bg-sky-100 px-1.5 py-0.5 text-[10px] font-bold uppercase text-sky-800">{u.role}</span>
+                                  </span>
+                                  <span className="text-[11px] font-normal text-slate-400">{u.count} events</span>
+                                </button>
+                              ))}
+                            </>
+                          )}
+
+                          {auditMenuData.actions.length > 0 && (
+                            <>
+                              <div className="border-y border-slate-100 bg-slate-50 px-3 py-1.5 text-[10px] font-bold uppercase tracking-wider text-slate-500">
+                                {auditScope.user !== null ? `ACTIVITY OF ${auditScope.user.toUpperCase()}` : "ACTIVITY TYPES"}
+                              </div>
+                              {auditMenuData.actions.map((a) => (
+                                <button
+                                  key={a.action}
+                                  type="button"
+                                  onClick={() => pickAuditScope({ user: auditScope.user, action: a.action })}
+                                  className="flex w-full items-center justify-between gap-2 px-3 py-2 text-left text-xs font-medium text-slate-800 hover:bg-blue-50"
+                                >
+                                  <span>
+                                    {auditScope.action === a.action ? "✓ " : ""}
+                                    {humanizeAction(a.action)}
+                                    <span className="ml-1.5 rounded-full bg-slate-100 px-1.5 py-0.5 text-[10px] font-semibold capitalize text-slate-600">{a.category}</span>
+                                  </span>
+                                  <span className="text-[11px] font-normal text-slate-400">{a.count}</span>
+                                </button>
+                              ))}
+                            </>
+                          )}
+
+                          {auditMenuData.users.length === 0 && auditMenuData.actions.length === 0 && (
+                            <div className="px-3 py-4 text-center text-xs text-slate-400">
+                              No matching user or activity. The table still searches the full text.
+                            </div>
+                          )}
+                        </div>
+                      )}
+                    </div>
                   </div>
 
                   <div className="overflow-x-auto rounded-lg border border-slate-200">
