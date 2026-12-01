@@ -62,6 +62,23 @@ function formatNumber(n: number | null | undefined) {
   return new Intl.NumberFormat("en-IN").format(Number(n));
 }
 
+// Groups plant-level customer names ("MATS, Pune1", "MATS, Chennai") into one company
+const COMPANY_ALIASES: [RegExp, string][] = [
+  [/^ifbapl\b/i, "IFBAPL"],
+  [/^ttr\b/i, "TTR"],
+  [/^mats\b/i, "MATS"],
+  [/^subros\b/i, "Subros"],
+];
+
+function getCompany(name: string): string {
+  const raw = (name || "").replace(/\s+/g, " ").trim();
+  if (!raw) return "Unknown";
+  for (const [re, label] of COMPANY_ALIASES) {
+    if (re.test(raw)) return label;
+  }
+  return raw.split(",")[0].trim() || raw;
+}
+
 function shiftMonthKey(ym: string, offset: number): string {
   if (!/^\d{4}-\d{2}$/.test(ym)) return ym;
   const [y, m] = ym.split("-").map(Number);
@@ -92,6 +109,53 @@ function deltaToneClass(text: string): string {
   if (text.startsWith("▼")) return "text-red-700";
   return "text-slate-500";
 }
+
+const SHORTCUT_GROUPS: { title: string; items: { keys: string[]; desc: string }[] }[] = [
+  {
+    title: "Navigation",
+    items: [
+      { keys: ["1"], desc: "Dashboard" },
+      { keys: ["2"], desc: "Analysis" },
+      { keys: ["3"], desc: "Records" },
+      { keys: ["4"], desc: "Upload" },
+      { keys: ["5"], desc: "Users (admin)" },
+      { keys: ["6"], desc: "Logs (admin)" },
+      { keys: ["["], desc: "Previous month" },
+      { keys: ["]"], desc: "Next month" },
+      { keys: ["T"], desc: "Jump to latest month" },
+    ],
+  },
+  {
+    title: "Search & focus",
+    items: [
+      { keys: ["/"], desc: "Focus the search box" },
+      { keys: ["↑↓"], desc: "Move through suggestions (Customer / Part / Line box)" },
+      { keys: ["Enter"], desc: "Pick the highlighted suggestion" },
+      { keys: ["Esc"], desc: "Clear search, close menus / this popup" },
+    ],
+  },
+  {
+    title: "Actions",
+    items: [
+      { keys: ["E"], desc: "Export CSV (Analysis, Records, Logs)" },
+      { keys: ["U"], desc: "Choose a file to upload" },
+      { keys: ["R"], desc: "Refresh data" },
+      { keys: ["C"], desc: "Reset all filters to default" },
+      { keys: ["M"], desc: "Matrix: Fill % ⇄ Shortfall units" },
+      { keys: ["?"], desc: "Show / hide this cheat sheet" },
+    ],
+  },
+  {
+    title: "Analysis tab",
+    items: [
+      { keys: ["Shift", "1"], desc: "Parts filter: All" },
+      { keys: ["Shift", "2"], desc: "Parts filter: Above commitment" },
+      { keys: ["Shift", "3"], desc: "Parts filter: Shortfall" },
+      { keys: ["Shift", "4"], desc: "Parts filter: Met" },
+      { keys: ["Shift", "5"], desc: "Parts filter: Chronic short" },
+    ],
+  },
+];
 
 const SUPPORTED_EXCEL_COLUMNS = [
   "Sl No", "Customer", "Customer Code", "PART No.", "Helper", "Customer Part No",
@@ -146,7 +210,7 @@ export default function Home() {
   const [compareMode, setCompareMode] = useState<string>("PREV");
   const [trendRange, setTrendRange] = useState<"6" | "12" | "all">("6");
   const [cmpSearch, setCmpSearch] = useState<string>("");
-  const [cmpFilter, setCmpFilter] = useState<"all" | "increased" | "decreased" | "unchanged">("all");
+  const [cmpFilter, setCmpFilter] = useState<"all" | "increased" | "decreased" | "unchanged" | "chronic">("all");
   const [cmpSortKey, setCmpSortKey] = useState<CmpSortKey>("diff");
   const [cmpSortDir, setCmpSortDir] = useState<"asc" | "desc">("asc");
 
@@ -164,6 +228,7 @@ export default function Home() {
   const [recordsSearch, setRecordsSearch] = useState<string>("");
   const [recordsCustomer, setRecordsCustomer] = useState<string>("ALL");
   const [showAllColumns, setShowAllColumns] = useState<boolean>(false);
+  const [hideZeroActivity, setHideZeroActivity] = useState<boolean>(false);
 
   // Upload tab controls
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -192,6 +257,9 @@ export default function Home() {
   const [trendYear, setTrendYear] = useState<string>("2026");
   const [lineSortKey, setLineSortKey] = useState<"line" | "commitment" | "dispatched" | "fillRate" | "shortfall">("fillRate");
   const [lineSortDir, setLineSortDir] = useState<"asc" | "desc">("desc");
+  const [matrixMetric, setMatrixMetric] = useState<"fill" | "shortfall">("fill");
+  const [scopeActiveIdx, setScopeActiveIdx] = useState<number>(-1);
+  const [showShortcuts, setShowShortcuts] = useState<boolean>(false);
 
   useEffect(() => {
     setSnapshotDate((prev) => prev || new Date().toISOString().slice(0, 10));
@@ -502,6 +570,50 @@ export default function Home() {
       .sort((a, b) => a.diff - b.diff);
   }, [analytics]);
 
+const dashboardExtras = useMemo(() => {
+    const demand = analytics?.summary.totalDemand || 0;
+    const commitment = analytics?.summary.totalCommitment || 0;
+    const planCoveragePct = demand > 0 ? Math.round((commitment / demand) * 1000) / 10 : null;
+
+    let zeroDispatchCount = 0;
+    let zeroDispatchQty = 0;
+    for (const r of analytics?.partRows || []) {
+      if (r.commitment > 0 && r.dispatched === 0) {
+        zeroDispatchCount += 1;
+        zeroDispatchQty += r.commitment;
+      }
+    }
+
+    return { planCoveragePct, zeroDispatchCount, zeroDispatchQty };
+  }, [analytics]);
+
+  const uploadSheetHealth = useMemo(() => {
+    const total = scheduleRows.length;
+    let activeRows = 0;
+    let numericOrBlankLines = 0;
+
+    for (const r of scheduleRows) {
+      const hasAnyQty = [
+        ...Object.values(r.monthlySchedules || {}),
+        ...Object.values(r.monthlyCommitments || {}),
+        ...Object.values(r.monthlyDispatches || {}),
+      ].some((val) => Number(val || 0) !== 0);
+      if (hasAnyQty) activeRows += 1;
+
+      const ln = (r.line || "").trim();
+      if (!ln || ln === "-" || /^\d+$/.test(ln)) {
+        numericOrBlankLines += 1;
+      }
+    }
+
+    return {
+      total,
+      activeRows,
+      zeroActivityRows: Math.max(0, total - activeRows),
+      numericOrBlankLines,
+    };
+  }, [scheduleRows]);
+
 const analysisAvailableMonths = useMemo(() => {
     const set = new Set<string>(analytics?.availableMonths || []);
     for (const r of scheduleRows) {
@@ -714,6 +826,19 @@ const analysisAvailableMonths = useMemo(() => {
     let aboveCount = 0;
     let shortfallCount = 0;
     let metCount = 0;
+    let chronicShortCount = 0;
+
+    const custPerfMap = new Map<
+      string,
+      {
+        customer: string;
+        partsSet: Set<string>;
+        demand: number;
+        commitment: number;
+        dispatched: number;
+        shortfall: number;
+      }
+    >();
 
     const allParts: {
       customer: string;
@@ -726,8 +851,20 @@ const analysisAvailableMonths = useMemo(() => {
       achievementRate: number | null;
       compareDemand: number;
       compareDelta: number;
+      shortMonths: number;
+      activeMonths: number;
+      isChronic: boolean;
       status: "shortfall" | "met" | "above" | "no_plan";
     }[] = [];
+
+    const scopedForPair = new Map<string, ScheduleRowItem[]>();
+    for (const r of scopedRows) {
+      const customer = (r.customerGroup || r.customer || "Unknown").trim();
+      const partNo = (r.partNo || "-").trim();
+      const pkey = `${customer}||${partNo}`;
+      if (!scopedForPair.has(pkey)) scopedForPair.set(pkey, []);
+      scopedForPair.get(pkey)!.push(r);
+    }
 
     for (const item of partAgg.values()) {
       totalDemand += item.demand;
@@ -757,6 +894,45 @@ const analysisAvailableMonths = useMemo(() => {
         }
       }
 
+      // Multi-month chronic shortfall streak across available sheet months
+      const pkey = `${item.customer}||${item.partNo}`;
+      const pairRows = scopedForPair.get(pkey) || [];
+      let shortMonths = 0;
+      let activeMonths = 0;
+      for (const mk of analysisAvailableMonths) {
+        let mComm = 0;
+        let mDisp = 0;
+        for (const pr of pairRows) {
+          mComm += getCommit(pr, mk);
+          mDisp += getDisp(pr, mk);
+        }
+        if (mComm > 0) {
+          activeMonths += 1;
+          if (mDisp < mComm) shortMonths += 1;
+        }
+      }
+      const isChronic = shortMonths >= 3;
+      if (isChronic) chronicShortCount += 1;
+
+      if (!custPerfMap.has(item.customer)) {
+        custPerfMap.set(item.customer, {
+          customer: item.customer,
+          partsSet: new Set(),
+          demand: 0,
+          commitment: 0,
+          dispatched: 0,
+          shortfall: 0,
+        });
+      }
+      const cPerf = custPerfMap.get(item.customer)!;
+      cPerf.partsSet.add(item.partNo);
+      cPerf.demand += item.demand;
+      cPerf.commitment += item.commitment;
+      cPerf.dispatched += item.dispatched;
+      if (item.commitment > 0 && diff < 0) {
+        cPerf.shortfall += diff;
+      }
+
       if (item.demand === 0 && item.commitment === 0 && item.dispatched === 0) {
         continue;
       }
@@ -779,9 +955,27 @@ const analysisAvailableMonths = useMemo(() => {
         diff,
         achievementRate: ach,
         compareDelta: item.demand - item.compareDemand,
+        shortMonths,
+        activeMonths,
+        isChronic,
         status,
       });
     }
+
+    const totalCustComm = [...custPerfMap.values()].reduce((s, c) => s + c.commitment, 0);
+    const customerConcentration = [...custPerfMap.values()]
+      .filter((c) => c.commitment > 0 || c.dispatched > 0 || c.demand > 0)
+      .map((c) => ({
+        customer: c.customer,
+        partsCount: c.partsSet.size,
+        demand: c.demand,
+        commitment: c.commitment,
+        dispatched: c.dispatched,
+        shortfall: c.shortfall,
+        sharePct: totalCustComm > 0 ? Math.round((c.commitment / totalCustComm) * 1000) / 10 : null,
+        fillRate: c.commitment > 0 ? Math.round((c.dispatched / c.commitment) * 1000) / 10 : null,
+      }))
+      .sort((a, b) => b.commitment - a.commitment);
 
     const momDiff = totalDemand - totalCompareDemand;
     const momPct = totalCompareDemand > 0 ? (momDiff / totalCompareDemand) * 100 : null;
@@ -809,10 +1003,12 @@ const analysisAvailableMonths = useMemo(() => {
         met: metCount,
         partsUp,
         partsDown,
+        chronicShort: chronicShortCount,
         momDiff,
         momPct,
       },
       parts: allParts,
+      customerConcentration,
     };
   }, [scheduleRows, analysisScope, analysisScopeText, analysisAvailableMonths, selectedMonth, compareMonthKey, targetPercent]);
 
@@ -833,6 +1029,7 @@ const analysisAvailableMonths = useMemo(() => {
       if (cmpFilter === "increased" && r.status !== "above") return false;
       if (cmpFilter === "decreased" && r.status !== "shortfall") return false;
       if (cmpFilter === "unchanged" && r.status !== "met") return false;
+      if (cmpFilter === "chronic" && !r.isChronic) return false;
       if (!q) return true;
       return (
         r.customer.toLowerCase().includes(q) ||
@@ -890,6 +1087,86 @@ const analysisAvailableMonths = useMemo(() => {
     return { items, totalCommitment, totalDispatched, totalShortfall, totalFillRate };
   }, [analysisComputed.parts, lineSortKey, lineSortDir]);
 
+  const companyLineMatrix = useMemo(() => {
+    type MCell = { commitment: number; dispatched: number; shortfall: number };
+    const blank = (): MCell => ({ commitment: 0, dispatched: 0, shortfall: 0 });
+    const cells = new Map<string, MCell>();
+    const rowTot = new Map<string, MCell>();
+    const colTot = new Map<string, MCell>();
+    const grand = blank();
+
+    const addTo = (m: Map<string, MCell>, key: string, p: { commitment: number; dispatched: number; shortfall: number }) => {
+      const cur = m.get(key) || blank();
+      cur.commitment += p.commitment;
+      cur.dispatched += p.dispatched;
+      cur.shortfall += p.shortfall;
+      m.set(key, cur);
+    };
+
+    for (const p of analysisComputed.parts) {
+      if (p.commitment <= 0 && p.dispatched <= 0) continue;
+      const company = getCompany(p.customer);
+      const line = !p.line || p.line === "-" || /^\d+$/.test(p.line) ? "Uncategorized" : p.line;
+      const item = {
+        commitment: p.commitment,
+        dispatched: p.dispatched,
+        shortfall: p.commitment > 0 && p.diff < 0 ? p.diff : 0,
+      };
+      addTo(cells, `${company}||${line}`, item);
+      addTo(rowTot, company, item);
+      addTo(colTot, line, item);
+      grand.commitment += item.commitment;
+      grand.dispatched += item.dispatched;
+      grand.shortfall += item.shortfall;
+    }
+
+    const companies = [...rowTot.entries()]
+      .sort((a, b) => b[1].commitment - a[1].commitment)
+      .map(([k]) => k);
+    const lines = [...colTot.entries()]
+      .sort((a, b) => b[1].commitment - a[1].commitment)
+      .map(([k]) => k);
+
+    return { companies, lines, cells, rowTot, colTot, grand };
+  }, [analysisComputed.parts]);
+
+  function matrixTone(commitment: number, dispatched: number): string {
+    if (commitment <= 0 && dispatched <= 0) return "text-slate-300";
+    if (commitment <= 0) return "bg-sky-50 text-sky-700";
+    const fill = (dispatched / commitment) * 100;
+    if (fill >= targetPercent) return "bg-emerald-100 text-emerald-800";
+    if (fill >= targetPercent - 10) return "bg-amber-100 text-amber-800";
+    return "bg-red-100 text-red-800";
+  }
+
+  function renderMatrixValue(c: { commitment: number; dispatched: number; shortfall: number } | undefined) {
+    if (!c || (c.commitment <= 0 && c.dispatched <= 0)) return <span>–</span>;
+    if (c.commitment <= 0) {
+      return (
+        <>
+          <div className="font-bold">No plan</div>
+          <div className="text-[10px] font-normal opacity-80">{formatNumber(c.dispatched)} shipped</div>
+        </>
+      );
+    }
+    const fill = Math.round((c.dispatched / c.commitment) * 1000) / 10;
+    if (matrixMetric === "shortfall") {
+      return (
+        <>
+          <div className="font-bold">{c.shortfall < 0 ? formatNumber(c.shortfall) : "0"}</div>
+          <div className="text-[10px] font-normal opacity-80">{fill.toFixed(1)}%</div>
+        </>
+      );
+    }
+    return (
+      <>
+        <div className="font-bold">{fill.toFixed(1)}%</div>
+        <div className="text-[10px] font-normal opacity-80">
+          {formatNumber(c.dispatched)} / {formatNumber(c.commitment)}
+        </div>
+      </>
+    );
+  }
   function toggleLineSort(key: "line" | "commitment" | "dispatched" | "fillRate" | "shortfall") {
     if (lineSortKey === key) {
       setLineSortDir((prev) => (prev === "asc" ? "desc" : "asc"));
@@ -904,6 +1181,14 @@ const analysisAvailableMonths = useMemo(() => {
     return scheduleRows.filter((r) => {
       const cname = (r.customerGroup || r.customer || "").trim();
       if (recordsCustomer !== "ALL" && cname !== recordsCustomer) return false;
+      if (hideZeroActivity) {
+        const hasAnyQty = [
+          ...Object.values(r.monthlySchedules || {}),
+          ...Object.values(r.monthlyCommitments || {}),
+          ...Object.values(r.monthlyDispatches || {}),
+        ].some((val) => Number(val || 0) !== 0);
+        if (!hasAnyQty) return false;
+      }
       if (!q) return true;
       return [
         r.serialNo,
@@ -920,7 +1205,7 @@ const analysisAvailableMonths = useMemo(() => {
         .toLowerCase()
         .includes(q);
     });
-  }, [scheduleRows, recordsSearch, recordsCustomer]);
+  }, [scheduleRows, recordsSearch, recordsCustomer, hideZeroActivity]);
 
   async function handleDeleteRow(rowId: number, partNo: string) {
     if (!window.confirm(`Delete schedule row for part "${partNo}"?`)) return;
@@ -1063,7 +1348,7 @@ const analysisAvailableMonths = useMemo(() => {
         <div className="mb-3 flex flex-wrap gap-5 text-xs text-slate-600">
           <span className="inline-flex items-center gap-1.5">
             <i className="bar-demand inline-block h-2.5 w-2.5 rounded-sm" />
-            Customer demand
+            Customer schedule
           </span>
           <span className="inline-flex items-center gap-1.5">
             <i className="bar-commit inline-block h-2.5 w-2.5 rounded-sm" />
@@ -1234,6 +1519,248 @@ const analysisAvailableMonths = useMemo(() => {
       return `${l.username} ${l.action} ${l.summary}`.toLowerCase().includes(q);
     });
   }, [auditLogs, auditCategory, auditSearch, inspectSession]);
+    function downloadTemplate() {
+    const now = new Date();
+    const startKey = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}`;
+    const months = Array.from({ length: 6 }, (_, i) => shiftMonthKey(startKey, i));
+
+    const esc = (v: string | number) => {
+      const s = String(v);
+      return /[",\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+    };
+
+    const info = ["Sl No", "Customer", "Customer code", "PART No.", "Helper", "Customer Part No", "Line", "Description"];
+
+    // Row 1: one month label over each 3-column group (same layout as the IFB sheet)
+    const monthRow = [...info.map(() => ""), ...months.flatMap((mk) => [`${mk}-01`, "", ""])];
+
+    // Row 2: column headers
+    const headerRow = [
+      ...info,
+      ...months.flatMap((mk) => {
+        const [y, m] = mk.split("-").map(Number);
+        return ["Actual customer schedule", `${SHORT_MONTHS[m - 1]}'${String(y).slice(-2)} schedule`, "Dispatch QTY"];
+      }),
+    ];
+
+    const example = (
+      sl: number, cust: string, code: string, part: string,
+      cpart: string, line: string, desc: string
+    ) => [sl, cust, code, part, `${code}${part}`, cpart, line, desc, ...months.flatMap(() => [1000, 800, 0])];
+
+    const rows = [
+      monthRow,
+      headerRow,
+      example(1, "Example Customer, Plant1", "100001", "40000001", "AB123001", "Radiator", "Example radiator - delete this row"),
+      example(2, "Example Customer, Plant2", "100002", "40000002", "AB123002", "IFB Blower", "Example blower - delete this row"),
+    ];
+
+    const csv = rows.map((r) => r.map(esc).join(",")).join("\r\n");
+    const blob = new Blob([csv], { type: "text/csv;charset=utf-8;" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = "IFB_Schedule_Template.csv";
+    postAuditEvent("EXPORT", "Downloaded upload template", "export").catch(() => {});
+    a.click();
+    URL.revokeObjectURL(url);
+  }
+
+  // Highlight the arrow-selected suggestion in the scope dropdown
+  useEffect(() => {
+    const root = scopeDropdownRef.current;
+    if (!root) return;
+    const items = root.querySelectorAll<HTMLButtonElement>("[data-scope-menu] button");
+    items.forEach((el, i) => {
+      if (i === scopeActiveIdx) {
+        el.style.backgroundColor = "#bfdbfe";
+        el.style.boxShadow = "inset 4px 0 0 #2563eb";
+        el.style.fontWeight = "700";
+        el.scrollIntoView({ block: "nearest" });
+      } else {
+        el.style.backgroundColor = "";
+        el.style.boxShadow = "";
+        el.style.fontWeight = "";
+      }
+    });
+  }, [scopeActiveIdx, scopeDropdownOpen, scopeMenuData]);
+
+    function resetAllFilters() {
+    // Shared
+    setTargetPercent(80);
+    // Analysis
+    setAnalysisScope({ type: "all" });
+    setAnalysisScopeText("");
+    setScopeDropdownOpen(false);
+    setScopeActiveIdx(-1);
+    setCompareMode("PREV");
+    setTrendRange("6");
+    setCmpSearch("");
+    setCmpFilter("all");
+    setCmpSortKey("diff");
+    setCmpSortDir("asc");
+    setLineSortKey("fillRate");
+    setLineSortDir("desc");
+    setMatrixMetric("fill");
+    // Records
+    setRecordsSearch("");
+    setRecordsCustomer("ALL");
+    setShowAllColumns(false);
+    setHideZeroActivity(false);
+    // Upload
+    setSelectedFile(null);
+    setSnapshotDate(new Date().toISOString().slice(0, 10));
+    if (fileInputRef.current) fileInputRef.current.value = "";
+    // Users form
+    setNewName("");
+    setNewUsername("");
+    setNewPassword("");
+    setNewRole("planner");
+    // Logs
+    setAuditView("logs");
+    setAuditCategory("all");
+    setAuditSearch("");
+    setInspectSession(null);
+    // Data filters: latest sheet, all customers, default month, 80% target
+    refreshData({
+      preferredSource: "__ALL__",
+      preferredCustomer: "ALL",
+      preferredMonth: "",
+      preferredTarget: 80,
+      resetCustomer: true,
+    });
+    setStatusMessage("All filters reset to default");
+    postAuditEvent("FILTER_CHANGE", "Reset all filters to default", "dashboard").catch(() => {});
+  }
+  // Keyboard shortcuts
+  useEffect(() => {
+    if (!authReady) return;
+
+    const handler = (e: KeyboardEvent) => {
+      if (e.ctrlKey || e.altKey || e.metaKey) return;
+
+      const el = e.target as HTMLElement | null;
+      const tag = el?.tagName || "";
+      const inputType = tag === "INPUT" ? (el as HTMLInputElement).type : "";
+      const isTyping =
+        tag === "TEXTAREA" ||
+        tag === "SELECT" ||
+        !!el?.isContentEditable ||
+        (tag === "INPUT" && !["checkbox", "radio", "button", "submit", "file"].includes(inputType));
+      const isAdmin = String(currentUser?.role || "").toLowerCase() === "admin";
+
+      // Esc works everywhere, even while typing
+      if (e.key === "Escape") {
+        if (showShortcuts) {
+          setShowShortcuts(false);
+          return;
+        }
+        setScopeDropdownOpen(false);
+        const kind = el?.getAttribute?.("data-shortcut-search");
+        if (kind === "scope") {
+          setAnalysisScope({ type: "all" });
+          setAnalysisScopeText("");
+        } else if (kind === "cmp") {
+          setCmpSearch("");
+        } else if (kind === "records") {
+          setRecordsSearch("");
+        } else if (kind === "audit") {
+          setAuditSearch("");
+        }
+        if (isTyping) el?.blur();
+        return;
+      }
+
+      if (isTyping) return;
+
+      if (e.key === "?") {
+        e.preventDefault();
+        setShowShortcuts((p) => !p);
+        return;
+      }
+      if (showShortcuts) return;
+
+      // Digits: tabs (plain) and part filters (Shift, Analysis only)
+      const digitMatch = /^Digit([1-9])$/.exec(e.code);
+      if (digitMatch) {
+        const n = Number(digitMatch[1]);
+        if (e.shiftKey) {
+          if (activeTab === "analysis" && n <= 5) {
+            e.preventDefault();
+            setCmpFilter((["all", "increased", "decreased", "unchanged", "chronic"] as const)[n - 1]);
+          }
+          return;
+        }
+        const tabOrder: TabKey[] = ["dashboard", "analysis", "records", "upload", "users", "logs"];
+        if (n <= 6) {
+          const target = tabOrder[n - 1];
+          if ((target === "users" || target === "logs") && !isAdmin) return;
+          e.preventDefault();
+          switchTab(target);
+        }
+        return;
+      }
+
+      // Month navigation
+      if (e.key === "[" || e.key === "]") {
+        const months = analysisAvailableMonths;
+        const i = months.indexOf(selectedMonth);
+        if (i < 0) return;
+        const next = months[i + (e.key === "]" ? 1 : -1)];
+        if (next) {
+          e.preventDefault();
+          refreshData({ preferredMonth: next });
+        }
+        return;
+      }
+
+      if (e.shiftKey) return;
+
+      switch (e.key.toLowerCase()) {
+        case "/": {
+          const field = document.querySelector<HTMLInputElement>("[data-shortcut-search]");
+          if (field) {
+            e.preventDefault();
+            field.focus();
+            field.select?.();
+          }
+          break;
+        }
+        case "t": {
+          const latest = analysisAvailableMonths[analysisAvailableMonths.length - 1];
+          if (latest && latest !== selectedMonth) refreshData({ preferredMonth: latest });
+          break;
+        }
+        case "u":
+          switchTab("upload");
+          fileInputRef.current?.click();
+          break;
+        case "r":
+          refreshData();
+          if (activeTab === "logs") loadAuditDashboard();
+          if (activeTab === "users") loadAdminUsers();
+          break;
+        case "e":
+          if (activeTab === "analysis") exportComparisonToCSV();
+          else if (activeTab === "records") exportRecordsToCSV();
+          else if (activeTab === "logs" && isAdmin && auditView === "logs") exportAuditLogsToCSV();
+          break;
+        case "m":
+          if (activeTab === "analysis") {
+            setMatrixMetric((p) => (p === "fill" ? "shortfall" : "fill"));
+          }
+          break;
+        case "c":
+          resetAllFilters();
+          break;
+        default:
+          break;
+      }
+    };
+
+    window.addEventListener("keydown", handler);
+    return () => window.removeEventListener("keydown", handler);
+  });
 
   if (!authReady) return null;
   const navItems: { key: TabKey; icon: string; label: string }[] = [
@@ -1266,6 +1793,14 @@ const analysisAvailableMonths = useMemo(() => {
             <span className="h-2 w-2 rounded-full bg-emerald-400" />
             <span>{loading ? "Syncing..." : "System Online | Connected"}</span>
           </div>
+            <button
+            type="button"
+            title="Keyboard shortcuts (?)"
+            onClick={() => setShowShortcuts(true)}
+            className="rounded border border-white/20 bg-white/10 px-2.5 py-1 font-mono text-xs font-bold text-slate-100 hover:bg-white/20 cursor-pointer"
+          >
+            ?
+          </button>
           <div className="rounded bg-black/25 px-3 py-1 font-mono text-xs text-slate-200">{clockText}</div>
           {currentUser && (
             <div className="inline-flex items-center gap-2 rounded-full border border-white/15 bg-white/10 py-1 pr-1.5 pl-3 text-xs font-medium">
@@ -1283,6 +1818,72 @@ const analysisAvailableMonths = useMemo(() => {
           )}
         </div>
       </header>
+
+      <input
+        ref={fileInputRef}
+        type="file"
+        accept=".xlsx,.xls,.csv"
+        onChange={handleFileSelect}
+        className="hidden"
+      />
+      {/* KEYBOARD SHORTCUTS CHEAT SHEET */}
+      {showShortcuts && (
+        <div
+          className="fixed inset-0 z-[300] flex items-center justify-center bg-slate-900/50 p-4"
+          onClick={() => setShowShortcuts(false)}
+        >
+          <div
+            role="dialog"
+            aria-label="Keyboard shortcuts"
+            onClick={(e) => e.stopPropagation()}
+            className="max-h-[85vh] w-full max-w-3xl overflow-y-auto rounded-2xl border border-slate-200 bg-white p-6 shadow-2xl"
+          >
+            <div className="mb-4 flex items-start justify-between gap-4">
+              <div>
+                <h2 className="text-lg font-bold text-[#123b63]">Keyboard Shortcuts</h2>
+                <p className="text-xs text-slate-500">
+                  Shortcuts are paused while you are typing in a box or using a dropdown. Press Esc to leave it.
+                </p>
+              </div>
+              <button
+                type="button"
+                aria-label="Close shortcuts"
+                onClick={() => setShowShortcuts(false)}
+                className="rounded px-2 py-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700 cursor-pointer"
+              >
+                ✕
+              </button>
+            </div>
+
+            <div className="grid grid-cols-1 gap-5 md:grid-cols-2">
+              {SHORTCUT_GROUPS.map((g) => (
+                <div key={g.title}>
+                  <h3 className="mb-2 border-b border-slate-200 pb-1 text-[11px] font-bold uppercase tracking-wider text-slate-500">
+                    {g.title}
+                  </h3>
+                  <ul className="space-y-1.5">
+                    {g.items.map((it) => (
+                      <li key={it.desc} className="flex items-center justify-between gap-3 text-xs">
+                        <span className="text-slate-700">{it.desc}</span>
+                        <span className="flex shrink-0 items-center gap-1">
+                          {it.keys.map((k, i) => (
+                            <span key={k} className="flex items-center gap-1">
+                              {i > 0 && <span className="text-slate-400">+</span>}
+                              <kbd className="min-w-6 rounded border border-slate-300 border-b-2 bg-slate-50 px-1.5 py-0.5 text-center font-mono text-[11px] font-semibold text-slate-800">
+                                {k}
+                              </kbd>
+                            </span>
+                          ))}
+                        </span>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              ))}
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* SIDEBAR + MAIN SHELL */}
       <div className="ifb-shell">
@@ -1481,7 +2082,12 @@ const analysisAvailableMonths = useMemo(() => {
                   <div>
                     <div className="text-[11px] font-bold uppercase text-slate-500">DISPATCHED</div>
                     <div className="text-2xl font-extrabold text-[#123b63] tabular-nums">{formatNumber(analytics?.summary.totalDispatched)}</div>
-                    <div className="text-xs text-slate-500">of {formatNumber(analytics?.summary.totalCommitment)} committed</div>
+                    <div className="text-xs text-slate-500">
+                      of {formatNumber(analytics?.summary.totalCommitment)} committed · Plan cov{" "}
+                      <strong className="text-slate-700">
+                        {dashboardExtras.planCoveragePct !== null ? `${dashboardExtras.planCoveragePct.toFixed(1)}%` : "–"}
+                      </strong>
+                    </div>
                   </div>
                 </div>
 
@@ -1506,11 +2112,14 @@ const analysisAvailableMonths = useMemo(() => {
                   <span className="rounded bg-slate-100 p-2 text-xl">⚠️</span>
                   <div>
                     <div className="text-[11px] font-bold uppercase text-slate-500">SHORTFALL</div>
-                    <div className="text-2xl font-extrabold text-violet-700">
+                    <div className="text-2xl font-extrabold text-violet-700 tabular-nums">
                       {(analytics?.summary.grossShortfall || 0) > 0 ? `-${formatNumber(analytics?.summary.grossShortfall)}` : "0"}
                     </div>
                     <div className="text-xs text-slate-500">
                       {analytics?.summary.partsShortfall || 0} parts short · {formatNumber(analytics?.summary.grossSurplus || 0)} above plan
+                    </div>
+                    <div className="mt-0.5 text-[11px] font-medium text-amber-700">
+                      {dashboardExtras.zeroDispatchCount} committed parts with 0 dispatch ({formatNumber(dashboardExtras.zeroDispatchQty)} units)
                     </div>
                   </div>
                 </div>
@@ -1599,13 +2208,39 @@ const analysisAvailableMonths = useMemo(() => {
                     <input
                       type="text"
                       value={analysisScopeText}
-                      onFocus={() => setScopeDropdownOpen(true)}
+                      onFocus={() => {
+                        setScopeDropdownOpen(true);
+                        setScopeActiveIdx(-1);
+                      }}
                       onClick={() => setScopeDropdownOpen(true)}
                       onChange={(e) => {
                         setAnalysisScope({ type: "all" });
                         setAnalysisScopeText(e.target.value);
                         setScopeDropdownOpen(true);
+                        setScopeActiveIdx(-1);
                       }}
+                      onKeyDown={(e) => {
+                        const root = scopeDropdownRef.current;
+                        if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+                          e.preventDefault();
+                          const down = e.key === "ArrowDown";
+                          if (!scopeDropdownOpen) {
+                            setScopeDropdownOpen(true);
+                            setScopeActiveIdx(0);
+                            return;
+                          }
+                          const count = root?.querySelectorAll("[data-scope-menu] button").length ?? 0;
+                          if (count === 0) return;
+                          setScopeActiveIdx((i) => (down ? Math.min(i + 1, count - 1) : Math.max(i - 1, 0)));
+                        } else if (e.key === "Enter" && scopeDropdownOpen && scopeActiveIdx >= 0) {
+                          const btn = root?.querySelectorAll<HTMLButtonElement>("[data-scope-menu] button")[scopeActiveIdx];
+                          if (btn) {
+                            e.preventDefault();
+                            btn.click();
+                          }
+                        }
+                      }}
+                      data-shortcut-search="scope"
                       placeholder="All customers & parts — type company, part, or line (e.g. blower)..."
                       className="w-full rounded-md border border-slate-300 py-2 pr-8 pl-2.5 font-normal transition focus:border-blue-500 focus:ring-2 focus:ring-blue-500/15 focus:outline-none"
                     />
@@ -1626,7 +2261,7 @@ const analysisAvailableMonths = useMemo(() => {
                   </div>
 
                   {scopeDropdownOpen && (
-                    <div className="absolute top-full left-0 right-0 z-50 mt-1 max-h-80 overflow-y-auto rounded-lg border border-slate-200 bg-white shadow-xl">
+                    <div data-scope-menu className="absolute top-full left-0 right-0 z-50 mt-1 max-h-80 overflow-y-auto rounded-lg border border-slate-200 bg-white shadow-xl">
                       <div className="border-b border-slate-100 px-3 py-1.5 text-[10px] font-bold uppercase tracking-wider text-slate-400">
                         RESET / ALL
                       </div>
@@ -1861,6 +2496,107 @@ const analysisAvailableMonths = useMemo(() => {
                 {renderTrendChart(analysisComputed.monthlyTrend, trendRange, true)}
               </div>
 
+              {/* Product Line × Company Matrix */}
+              <div className="ifb-panel">
+                <div className="mb-3 flex flex-wrap items-start justify-between gap-3">
+                  <div>
+                    <h3 className="text-base font-bold">Product Line × Company · {formatQuoteMonth(selectedMonth)}</h3>
+                    <p className="text-xs text-slate-500">
+                      Dispatched ÷ commitment for each company and product line in the selected scope. Plants of the same company (e.g. MATS Pune1, Pune2, Chennai) are combined.
+                    </p>
+                  </div>
+                  <div className="inline-flex rounded-md border border-slate-300 bg-slate-100 p-0.5 text-xs font-semibold">
+                    {(
+                      [
+                        { key: "fill", label: "Fill %" },
+                        { key: "shortfall", label: "Shortfall units" },
+                      ] as const
+                    ).map((m) => (
+                      <button
+                        key={m.key}
+                        type="button"
+                        onClick={() => setMatrixMetric(m.key)}
+                        className={`rounded px-2.5 py-1 ${matrixMetric === m.key ? "bg-white text-blue-800 shadow-xs" : "text-slate-600"}`}
+                      >
+                        {m.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="mb-3 flex flex-wrap items-center gap-4 text-[11px] text-slate-600">
+                  <span className="inline-flex items-center gap-1.5"><i className="inline-block h-2.5 w-2.5 rounded-sm bg-emerald-200" /> ≥ {targetPercent}%</span>
+                  <span className="inline-flex items-center gap-1.5"><i className="inline-block h-2.5 w-2.5 rounded-sm bg-amber-200" /> within 10 pts of target</span>
+                  <span className="inline-flex items-center gap-1.5"><i className="inline-block h-2.5 w-2.5 rounded-sm bg-red-200" /> below</span>
+                  <span className="inline-flex items-center gap-1.5"><i className="inline-block h-2.5 w-2.5 rounded-sm bg-sky-100" /> shipped with no plan</span>
+                </div>
+
+                <div className="max-h-[480px] overflow-auto rounded-lg border border-slate-200">
+                  <table className="w-full border-separate border-spacing-0 text-center text-xs">
+                    <thead>
+                      <tr className="text-[11px] uppercase text-slate-500">
+                        <th className="sticky top-0 left-0 z-30 border-b border-slate-200 bg-slate-50 px-3 py-2.5 text-left">
+                          Company
+                        </th>
+                        {companyLineMatrix.lines.map((ln) => (
+                          <th key={ln} className="sticky top-0 z-20 whitespace-nowrap border-b border-slate-200 bg-slate-50 px-3 py-2.5">
+                            {ln}
+                          </th>
+                        ))}
+                        <th className="sticky top-0 z-20 whitespace-nowrap border-b border-l border-slate-200 bg-slate-100 px-3 py-2.5">
+                          Total
+                        </th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {companyLineMatrix.companies.map((co) => {
+                        const tot = companyLineMatrix.rowTot.get(co);
+                        return (
+                          <tr key={co}>
+                            <td className="sticky left-0 z-10 whitespace-nowrap border-b border-slate-100 bg-white px-3 py-2 text-left font-bold text-slate-900">
+                              {co}
+                            </td>
+                            {companyLineMatrix.lines.map((ln) => {
+                              const c = companyLineMatrix.cells.get(`${co}||${ln}`);
+                              return (
+                                <td
+                                  key={ln}
+                                  title={
+                                    c
+                                      ? `${co} · ${ln}\nCommitment ${formatNumber(c.commitment)}\nDispatched ${formatNumber(c.dispatched)}`
+                                      : ""
+                                  }
+                                  className={`border-b border-l border-white px-3 py-2 ${matrixTone(c?.commitment ?? 0, c?.dispatched ?? 0)}`}
+                                >
+                                  {renderMatrixValue(c)}
+                                </td>
+                              );
+                            })}
+                            <td className={`border-b border-l border-slate-200 px-3 py-2 ${matrixTone(tot?.commitment ?? 0, tot?.dispatched ?? 0)}`}>
+                              {renderMatrixValue(tot)}
+                            </td>
+                          </tr>
+                        );
+                      })}
+                      <tr className="font-bold">
+                        <td className="sticky left-0 z-10 border-t border-slate-200 bg-slate-100 px-3 py-2 text-left">Total</td>
+                        {companyLineMatrix.lines.map((ln) => {
+                          const c = companyLineMatrix.colTot.get(ln);
+                          return (
+                            <td key={ln} className={`border-t border-l border-white px-3 py-2 ${matrixTone(c?.commitment ?? 0, c?.dispatched ?? 0)}`}>
+                              {renderMatrixValue(c)}
+                            </td>
+                          );
+                        })}
+                        <td className={`border-t border-l border-slate-200 px-3 py-2 ${matrixTone(companyLineMatrix.grand.commitment, companyLineMatrix.grand.dispatched)}`}>
+                          {renderMatrixValue(companyLineMatrix.grand)}
+                        </td>
+                      </tr>
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+
               <div className="ifb-panel">
                 <div className="mb-3 flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 pb-3">
                   <div>
@@ -1890,6 +2626,7 @@ const analysisAvailableMonths = useMemo(() => {
                     type="text"
                     value={cmpSearch}
                     onChange={(e) => setCmpSearch(e.target.value)}
+                    data-shortcut-search="cmp"
                     placeholder="🔍 Search customer, part no, line..."
                     className="w-72 rounded border border-slate-300 bg-white px-3 py-1.5 text-xs transition focus:border-blue-500 focus:ring-2 focus:ring-blue-500/15 focus:outline-none"
                   />
@@ -1900,6 +2637,7 @@ const analysisAvailableMonths = useMemo(() => {
                         { key: "increased", label: `Above commitment (${analysisComputed.counts.above})` },
                         { key: "decreased", label: `Shortfall (${analysisComputed.counts.shortfall})` },
                         { key: "unchanged", label: `Met (${analysisComputed.counts.met})` },
+                        { key: "chronic", label: `Chronic short ≥3m (${analysisComputed.counts.chronicShort})` },
                       ] as const
                     ).map((pill) => (
                       <button
@@ -1985,7 +2723,19 @@ const analysisAvailableMonths = useMemo(() => {
                           <tr key={`${r.customer}-${r.partNo}-${r.line}`} className="hover:bg-slate-50/80 transition-colors">
                             <td className="py-2 px-2 font-semibold">{r.customer}</td>
                             <td className="py-2 px-2"><span className="rounded border border-slate-200 bg-slate-100 px-1.5 py-0.5 font-mono">{r.partNo}</span></td>
-                            <td className="py-2 px-2">{r.line}</td>
+                            <td className="py-2 px-2">
+                              {r.line}
+                              {r.shortMonths > 0 && (
+                                <span
+                                  title={`Short in ${r.shortMonths} of ${r.activeMonths} committed months`}
+                                  className={`ml-1.5 inline-block rounded px-1.5 py-0.5 text-[10px] font-bold ${
+                                    r.isChronic ? "bg-amber-100 text-amber-800" : "bg-slate-100 text-slate-600"
+                                  }`}
+                                >
+                                  {r.shortMonths}m short
+                                </span>
+                              )}
+                            </td>
                             <td className="py-2 px-2 text-right">{formatNumber(r.demand)}</td>
                             <td className="py-2 px-2 text-right">{formatNumber(r.commitment)}</td>
                             <td className="py-2 px-2 text-right">{formatNumber(r.dispatched)}</td>
@@ -2131,6 +2881,7 @@ const analysisAvailableMonths = useMemo(() => {
                   type="text"
                   value={recordsSearch}
                   onChange={(e) => setRecordsSearch(e.target.value)}
+                  data-shortcut-search="records"
                   placeholder="🔍 Search customer, part, line, description, or source..."
                   className="w-64 rounded border border-slate-300 bg-white px-3 py-1.5 transition focus:border-blue-500 focus:ring-2 focus:ring-blue-500/15 focus:outline-none"
                 />
@@ -2168,6 +2919,14 @@ const analysisAvailableMonths = useMemo(() => {
                     }}
                   />
                   Show all columns
+                </label>
+                <label className="flex items-center gap-1.5 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={hideZeroActivity}
+                    onChange={(e) => setHideZeroActivity(e.target.checked)}
+                  />
+                  Hide zero-activity rows
                 </label>
                 <span className="text-slate-500">Showing {filteredRecordsRows.length} of {scheduleRows.length} records</span>
               </div>
@@ -2247,6 +3006,13 @@ const analysisAvailableMonths = useMemo(() => {
                     <h2 className="text-lg font-bold">Upload Schedule Data</h2>
                     <p className="text-xs text-slate-500">Upload your schedule to view it on the dashboard and in records. Existing saved schedules remain available.</p>
                   </div>
+                  <button
+                    type="button"
+                    onClick={downloadTemplate}
+                    className="rounded-md border border-slate-300 bg-white px-3.5 py-2 text-xs font-semibold text-slate-800 hover:bg-slate-50 cursor-pointer"
+                  >
+                    📄 Download Template
+                  </button>
                 </div>
 
                 <div
@@ -2272,7 +3038,6 @@ const analysisAvailableMonths = useMemo(() => {
                   >
                     Browse Files on Computer
                   </button>
-                  <input ref={fileInputRef} type="file" accept=".xlsx,.xls,.csv" onChange={handleFileSelect} className="hidden" />
                   {selectedFile && (
                     <div className="mt-3 inline-block rounded-full bg-blue-100 px-3 py-1 text-xs font-semibold text-blue-800">
                       Selected: {selectedFile.name}
@@ -2318,6 +3083,21 @@ const analysisAvailableMonths = useMemo(() => {
                   <div>
                     <h3 className="text-base font-bold">Imported Excel Files &amp; Snapshots</h3>
                     <p className="text-xs text-slate-500">Manage uploaded schedule workbooks. Download original spreadsheets or delete snapshots.</p>
+                    {uploadSheetHealth.total > 0 && (
+                    <div className="mt-1.5 flex flex-wrap gap-2 text-[11px] font-medium">
+                      <span className="rounded-full bg-emerald-50 px-2.5 py-0.5 text-emerald-700">
+                        {formatNumber(uploadSheetHealth.activeRows)} active rows
+                      </span>
+                      <span className="rounded-full bg-slate-100 px-2.5 py-0.5 text-slate-600">
+                        {formatNumber(uploadSheetHealth.zeroActivityRows)} zero-activity rows
+                      </span>
+                      {uploadSheetHealth.numericOrBlankLines > 0 && (
+                        <span className="rounded-full bg-amber-50 px-2.5 py-0.5 text-amber-700">
+                          {uploadSheetHealth.numericOrBlankLines} rows with numeric/blank Line
+                        </span>
+                      )}
+                    </div>
+                  )}
                   </div>
                   <button
                     type="button"
@@ -2562,6 +3342,7 @@ const analysisAvailableMonths = useMemo(() => {
                       type="text"
                       value={auditSearch}
                       onChange={(e) => setAuditSearch(e.target.value)}
+                      data-shortcut-search="audit"
                       placeholder="Search user or event..."
                       className="w-56 rounded-md border border-slate-300 px-3 py-1.5 text-xs transition focus:border-blue-500 focus:ring-2 focus:ring-blue-500/15 focus:outline-none"
                     />
