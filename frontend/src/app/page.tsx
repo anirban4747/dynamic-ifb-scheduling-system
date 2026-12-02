@@ -25,6 +25,7 @@ import {
   PortalUserInfo,
   SnapshotItem,
   uploadScheduleWorkbook,
+  UploadReport,
   updateScheduleRow,
   updateUser,
 } from "@/lib/api";
@@ -338,7 +339,7 @@ export default function Home() {
 
   useEffect(() => {
     if (!error) return;
-    const timer = setTimeout(() => setError(""), 5000);
+    const timer = setTimeout(() => setError(""), 9000);
     return () => clearTimeout(timer);
   }, [error]);
 
@@ -375,6 +376,7 @@ export default function Home() {
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [snapshotDate, setSnapshotDate] = useState<string>("");
   const [uploading, setUploading] = useState<boolean>(false);
+  const [uploadReport, setUploadReport] = useState<UploadReport | null>(null);
 
   // Auth / Users / Logs state
   const [currentUser, setCurrentUser] = useState<PortalUserInfo | null>(null);
@@ -632,21 +634,40 @@ export default function Home() {
   }
 
   async function uploadExcel(fileOverride?: File) {
+    if (uploading) return; // ignore a second drop or click while one upload is running
     const targetFile = fileOverride || selectedFile;
     if (!targetFile) {
       setError("Please choose or drop an Excel file first.");
       return;
     }
+    if (!/\.(xlsx|xls|csv)$/i.test(targetFile.name)) {
+      setError("Only .xlsx, .xls or .csv files are supported.");
+      return;
+    }
+    if (targetFile.size > 15 * 1024 * 1024) {
+      setError("This file is larger than 15 MB. Remove unused sheets or formatting, or split it, and try again.");
+      return;
+    }
     setUploading(true);
     setError("");
     setStatusMessage("");
+    setUploadReport(null);
     try {
       const uploaded = await uploadScheduleWorkbook(targetFile, snapshotDate);
-      setStatusMessage(`Uploaded "${uploaded.filename}" (${uploaded.rowCount} rows) successfully`);
+      const rep = uploaded.report;
+      const range =
+        rep.months.length > 0
+          ? ` (${formatShortMonth(rep.months[0])} to ${formatShortMonth(rep.months[rep.months.length - 1])})`
+          : "";
+      setStatusMessage(`Uploaded "${uploaded.filename}": ${uploaded.rowCount} rows, ${rep.months.length} months${range}`);
       setSelectedFile(null);
       await refreshData({ preferredSource: uploaded.snapshotId, resetCustomer: true });
       if (currentUser?.role === "admin") await loadAuditDashboard(currentUser);
-      switchTab("dashboard");
+      if (rep.warnings.length > 0) {
+        setUploadReport(rep); // stay on this tab so the warnings can be read
+      } else {
+        switchTab("dashboard");
+      }
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : "Upload failed.");
     } finally {
@@ -4052,6 +4073,52 @@ const analysisAvailableMonths = useMemo(() => {
                 >
                   🚀 {uploading ? "Uploading..." : "Upload & Process Spreadsheet"}
                 </button>
+
+                {uploading && (
+                  <p className="text-xs text-slate-500">
+                    Reading the file… if the server has been idle this can take up to a minute.
+                  </p>
+                )}
+
+                {uploadReport && (
+                  <div className="rounded-lg border border-amber-200 bg-amber-50 p-4 text-xs">
+                    <div className="flex items-start justify-between gap-3">
+                      <div>
+                        <div className="font-bold text-amber-900">Upload finished, but please check these points</div>
+                        <p className="mt-0.5 text-amber-800">
+                          {formatNumber(uploadReport.rows)} rows · {uploadReport.months.length} months
+                          {uploadReport.months.length > 0 &&
+                            ` (${formatShortMonth(uploadReport.months[0])} to ${formatShortMonth(uploadReport.months[uploadReport.months.length - 1])})`}
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        aria-label="Dismiss"
+                        onClick={() => setUploadReport(null)}
+                        className="rounded px-1.5 text-amber-700 hover:bg-amber-100 cursor-pointer"
+                      >
+                        ✕
+                      </button>
+                    </div>
+                    <ul className="mt-2 list-disc space-y-1 pl-5 text-amber-900">
+                      {uploadReport.warnings.map((w, i) => (
+                        <li key={i}>{w}</li>
+                      ))}
+                    </ul>
+                    {uploadReport.sheets.length > 1 && (
+                      <ul className="mt-2 space-y-0.5 border-t border-amber-200 pt-2 text-amber-800">
+                        {uploadReport.sheets.map((s) => (
+                          <li key={s.name}>
+                            <span className="font-semibold">{s.name}</span>:{" "}
+                            {s.status === "read"
+                              ? `${s.rows} rows, ${formatShortMonth(s.months[0])} to ${formatShortMonth(s.months[s.months.length - 1])}`
+                              : `skipped (${s.reason})`}
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+                  </div>
+                )}
 
                 <div className="rounded-lg border border-slate-200 bg-slate-50 p-4 text-xs">
                   <div className="font-bold text-slate-800">Supported Excel columns, including the IFB monthly plan layout</div>

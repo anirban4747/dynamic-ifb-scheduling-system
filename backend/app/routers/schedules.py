@@ -1,5 +1,6 @@
 ﻿import re
 from pydantic import BaseModel, Field
+import logging
 from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
@@ -9,9 +10,15 @@ from app.config import settings
 from app.db import get_db
 from app.models import PortalUser, ScheduleRow, ScheduleSnapshot
 from app.routers.auth_audit import get_current_user, record_audit
-from app.services.excel_parser import parse_schedule_workbook
+from starlette.concurrency import run_in_threadpool
+from app.services.excel_parser import ScheduleFileError, parse_schedule_workbook_with_report
 
 router = APIRouter(prefix="/api/schedules", tags=["schedules"], dependencies=[Depends(get_current_user)])
+
+logger = logging.getLogger(__name__)
+
+MAX_UPLOAD_MB = 15
+MAX_UPLOAD_BYTES = MAX_UPLOAD_MB * 1024 * 1024
 
 
 @router.post("/upload")
@@ -21,59 +28,114 @@ async def upload_schedule_file(
     current_user: PortalUser = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    filename = file.filename or "schedule.xlsx"
+    filename = Path(file.filename or "schedule.xlsx").name
     if not filename.lower().endswith((".xlsx", ".xls", ".csv")):
         raise HTTPException(status_code=400, detail="Only .xlsx, .xls, or .csv files are supported.")
 
-    content = await file.read()
-    parsed = parse_schedule_workbook(content, filename)
-    if not parsed:
-        raise HTTPException(status_code=400, detail="No valid schedule rows found in workbook.")
-
-    uploads_path = Path(settings.uploads_dir)
-    uploads_path.mkdir(parents=True, exist_ok=True)
-    snapshot_id = uuid4().hex[:12]
-    safe_name = f"{snapshot_id}_{Path(filename).name}"
-    (uploads_path / safe_name).write_bytes(content)
+    # Read at most one byte over the limit, so an oversized file is rejected without loading all of it
+    content = await file.read(MAX_UPLOAD_BYTES + 1)
+    if len(content) > MAX_UPLOAD_BYTES:
+        raise HTTPException(
+            status_code=413,
+            detail=f"This file is larger than {MAX_UPLOAD_MB} MB. Remove unused sheets or formatting, or split it, and try again.",
+        )
+    if not content:
+        raise HTTPException(status_code=400, detail="The file is empty.")
 
     snap_date = (snapshot_date or "").strip() or datetime.now(timezone.utc).strftime("%Y-%m-%d")
-    snapshot = ScheduleSnapshot(
-        id=snapshot_id,
-        filename=filename,
-        source_name=filename,
-        snapshot_date=snap_date,
-        row_count=len(parsed),
-    )
-    db.add(snapshot)
+    try:
+        datetime.strptime(snap_date, "%Y-%m-%d")
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Snapshot date must look like 2026-09-30.")
 
-    for item in parsed:
-        db.add(
-            ScheduleRow(
-                snapshot_id=snapshot_id,
-                serial_no=item["serial_no"],
-                customer=item["customer"],
-                customer_group=item["customer_group"],
-                customer_code=item["customer_code"],
-                part_no=item["part_no"],
-                customer_part_no=item["customer_part_no"],
-                line=item["line"],
-                product_description=item["product_description"],
-                monthly_schedules=item["monthly_schedules"],
-                monthly_commitments=item["monthly_commitments"],
-                monthly_dispatches=item["monthly_dispatches"],
-            )
+    # Parse in a worker thread so one slow file cannot freeze every other request
+    try:
+        parsed, report = await run_in_threadpool(parse_schedule_workbook_with_report, content, filename)
+    except ScheduleFileError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except Exception:
+        logger.exception("Could not parse upload %s", filename)
+        raise HTTPException(
+            status_code=400,
+            detail="This file could not be processed. Please check that it follows the downloadable template.",
         )
 
-    db.commit()
-    record_audit(db, current_user.username, current_user.role, "SCHEDULE_UPLOAD", f"Uploaded {filename} ({len(parsed)} rows)", "change")
+    if not parsed:
+        reasons = "; ".join(
+            f"'{s['name']}': {s['reason']}" for s in report["sheets"] if s["status"] == "skipped"
+        )
+        raise HTTPException(
+            status_code=400,
+            detail="No valid schedule rows found." + (f" ({reasons})" if reasons else ""),
+        )
+
+    duplicate = (
+        db.query(ScheduleSnapshot)
+        .filter(
+            ScheduleSnapshot.filename == filename,
+            ScheduleSnapshot.snapshot_date == snap_date,
+            ScheduleSnapshot.row_count == len(parsed),
+        )
+        .first()
+    )
+    if duplicate:
+        report["warnings"].append(
+            "A snapshot with the same file name, date and row count already exists. You may have uploaded this file twice."
+        )
+
+    snapshot_id = uuid4().hex[:12]
+    uploads_path = Path(settings.uploads_dir)
+    uploads_path.mkdir(parents=True, exist_ok=True)
+    saved_file = uploads_path / f"{snapshot_id}_{filename}"
+    try:
+        saved_file.write_bytes(content)
+        db.add(
+            ScheduleSnapshot(
+                id=snapshot_id,
+                filename=filename,
+                source_name=filename,
+                snapshot_date=snap_date,
+                row_count=len(parsed),
+            )
+        )
+        db.add_all(
+            [
+                ScheduleRow(
+                    snapshot_id=snapshot_id,
+                    serial_no=item["serial_no"],
+                    customer=item["customer"],
+                    customer_group=item["customer_group"],
+                    customer_code=item["customer_code"],
+                    part_no=item["part_no"],
+                    customer_part_no=item["customer_part_no"],
+                    line=item["line"],
+                    product_description=item["product_description"],
+                    monthly_schedules=item["monthly_schedules"],
+                    monthly_commitments=item["monthly_commitments"],
+                    monthly_dispatches=item["monthly_dispatches"],
+                )
+                for item in parsed
+            ]
+        )
+        db.commit()
+    except Exception:
+        db.rollback()
+        saved_file.unlink(missing_ok=True)  # do not leave an orphan file behind
+        logger.exception("Could not save upload %s", filename)
+        raise HTTPException(status_code=500, detail="The file was read but could not be saved. Please try again.")
+
+    record_audit(
+        db, current_user.username, current_user.role, "SCHEDULE_UPLOAD",
+        f"Uploaded {filename} ({len(parsed)} rows, {len(report['months'])} months)", "change",
+    )
     return {
         "status": "ok",
         "snapshotId": snapshot_id,
         "filename": filename,
         "snapshotDate": snap_date,
         "rowCount": len(parsed),
+        "report": report,
     }
-
 
 @router.get("/snapshots")
 def list_snapshots(db: Session = Depends(get_db)):

@@ -55,6 +55,15 @@ export type ScheduleRowItem = {
   monthlyDispatches: Record<string, number>;
 };
 
+export type UploadReport = {
+  rows: number;
+  months: string[];
+  warnings: string[];
+  sheets: { name: string; status: "read" | "skipped"; rows: number; months: string[]; reason: string }[];
+};
+
+const UPLOAD_TIMEOUT_MS = 120_000;
+
 export type SnapshotItem = {
   snapshotId: string;
   filename: string;
@@ -310,20 +319,45 @@ export async function fetchAnalytics(params: {
 export async function uploadScheduleWorkbook(
   file: File,
   snapshotDate?: string
-): Promise<{ snapshotId: string; filename: string; snapshotDate: string; rowCount: number }> {
+): Promise<{ snapshotId: string; filename: string; snapshotDate: string; rowCount: number; report: UploadReport }> {
   const formData = new FormData();
   formData.append("file", file);
   if (snapshotDate) {
     formData.append("snapshot_date", snapshotDate);
   }
-  const res = await fetch(`${API_BASE_URL}/api/schedules/upload`, {
-    method: "POST",
-    headers: { ...authHeaders() },
-    body: formData,
-  });
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), UPLOAD_TIMEOUT_MS);
+  let res: Response;
+  try {
+    res = await fetch(`${API_BASE_URL}/api/schedules/upload`, {
+      method: "POST",
+      headers: { ...authHeaders() },
+      body: formData,
+      signal: controller.signal,
+    });
+  } catch (err) {
+    if (err instanceof DOMException && err.name === "AbortError") {
+      throw new Error("The upload took longer than 2 minutes and was stopped. The server may be busy or waking up. Please try again.");
+    }
+    throw new Error("Could not reach the server. If it has been idle it may be waking up, so wait a minute and try again.");
+  } finally {
+    clearTimeout(timer);
+  }
+
+  if (res.status === 401) {
+    throw new Error("Your session has expired. Please sign in again.");
+  }
   if (!res.ok) {
     const errBody = await res.json().catch(() => ({}));
-    throw new Error(errBody.detail || errBody.message || "Upload failed");
+    const d = errBody?.detail;
+    const text =
+      typeof d === "string"
+        ? d
+        : Array.isArray(d)
+          ? d.map((x: { msg?: string }) => x.msg).join("; ")
+          : errBody?.message || "";
+    throw new Error(text || `Upload failed (${res.status})`);
   }
   return res.json();
 }

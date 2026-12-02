@@ -1,5 +1,6 @@
 ﻿from datetime import date, datetime
-from io import BytesIO
+import csv
+from io import BytesIO, StringIO
 import re
 from typing import Any
 
@@ -100,17 +101,69 @@ def to_number(val: Any) -> int:
     except ValueError:
         return 0
 
+MAX_SHEET_ROWS = 50_000  # rows read per sheet; a sheet formatted down to row 1,048,576 would otherwise crawl
+
+try:  # fast Excel reader: far quicker than openpyxl on style-heavy workbooks (also reads old .xls)
+    import python_calamine  # noqa: F401
+
+    _HAS_CALAMINE = True
+except ImportError:
+    _HAS_CALAMINE = False
+
+
+class ScheduleFileError(ValueError):
+    """A problem with the uploaded file that can be explained to the user."""
+
+
+def _month_label(mk: str) -> str:
+    names = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+    y, m = mk.split("-")
+    return f"{names[int(m) - 1]}-{y[2:]}"
+
+
+def _read_csv(file_bytes: bytes) -> pd.DataFrame:
+    """Tolerates a BOM, Windows encodings and rows of different lengths (e.g. a one-cell title line)."""
+    text = None
+    for enc in ("utf-8-sig", "cp1252"):
+        try:
+            text = file_bytes.decode(enc)
+            break
+        except UnicodeDecodeError:
+            continue
+    if text is None:
+        text = file_bytes.decode("utf-8", errors="replace")
+    rows = list(csv.reader(StringIO(text)))[:MAX_SHEET_ROWS]
+    width = max((len(r) for r in rows), default=0)
+    if width == 0:
+        raise ScheduleFileError("The CSV file is empty.")
+    df = pd.DataFrame([r + [""] * (width - len(r)) for r in rows], dtype=object)
+    return df.mask(df == "", pd.NA)
+
 
 def _read_all_sheets(file_bytes: bytes, filename: str) -> list[tuple[str, pd.DataFrame]]:
-    """Read every sheet of the workbook with no header and no type guessing."""
+    """Read every sheet with no header and no type guessing."""
+    if not file_bytes:
+        raise ScheduleFileError("The file is empty.")
     if filename.lower().endswith(".csv"):
-        df = pd.read_csv(
-            BytesIO(file_bytes), header=None, dtype=object,
-            encoding_errors="replace", skip_blank_lines=False,
-        )
-        return [("csv", df)]
-    sheets = pd.read_excel(BytesIO(file_bytes), header=None, dtype=object, sheet_name=None)
-    return [(str(name), df) for name, df in sheets.items()]
+        return [("csv", _read_csv(file_bytes))]
+
+    engines: list[str | None] = ["calamine", None] if _HAS_CALAMINE else [None]
+    last_error: Exception | None = None
+    for engine in engines:
+        try:
+            kwargs: dict[str, Any] = {
+                "header": None, "dtype": object, "sheet_name": None, "nrows": MAX_SHEET_ROWS,
+            }
+            if engine:
+                kwargs["engine"] = engine
+            sheets = pd.read_excel(BytesIO(file_bytes), **kwargs)
+            return [(str(name), df) for name, df in sheets.items()]
+        except Exception as exc:  # fall back to the next reader
+            last_error = exc
+    raise ScheduleFileError(
+        "This file could not be read as an Excel workbook. It may be corrupted, password-protected, "
+        "or not really an .xlsx/.xls file. Try opening it in Excel and saving it again."
+    ) from last_error
 
 
 def _find_header_row(raw: pd.DataFrame) -> int | None:
@@ -121,16 +174,21 @@ def _find_header_row(raw: pd.DataFrame) -> int | None:
     return None
 
 
-def _parse_sheet(raw: pd.DataFrame, strict: bool) -> list[dict[str, Any]]:
-    """Parse one sheet. In strict mode (multi-sheet files) sheets that are not schedules are skipped."""
+def _parse_sheet(raw: pd.DataFrame, strict: bool) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Parse one sheet. Returns (rows, info). Sheets that are not schedules come back as 'skipped'."""
+    info: dict[str, Any] = {
+        "status": "read", "reason": "", "months": [], "truncated": len(raw) >= MAX_SHEET_ROWS,
+    }
     raw = raw.dropna(how="all").reset_index(drop=True)
     if raw.empty:
-        return []
+        info.update(status="skipped", reason="Sheet is empty")
+        return [], info
 
     header_idx = _find_header_row(raw)
     if header_idx is None:
         if strict:
-            return []
+            info.update(status="skipped", reason='No header row containing "Customer" and "Part No" was found')
+            return [], info
         header_idx = 0
     headers = list(raw.iloc[header_idx].values)
     ncols = len(headers)
@@ -145,7 +203,6 @@ def _parse_sheet(raw: pd.DataFrame, strict: bool) -> list[dict[str, Any]]:
                 current = mk
             group_months[j] = current
 
-    # ---- Info columns -------------------------------------------------
     keys = [norm_header(h) for h in headers]
 
     def pick(*names: str, contains: tuple[str, ...] = (), exclude: tuple[str, ...] = ()) -> int | None:
@@ -168,7 +225,6 @@ def _parse_sheet(raw: pd.DataFrame, strict: bool) -> list[dict[str, Any]]:
     c_line = pick("line", "prodline", "productionline")
     c_desc = pick("description", "desc", "productdescription")
 
-    # ---- Month columns ------------------------------------------------
     month_cols: list[tuple[int, str, str]] = []  # (column index, "YYYY-MM", kind)
     for j in range(ncols):
         text = clean_text(headers[j])
@@ -177,20 +233,23 @@ def _parse_sheet(raw: pd.DataFrame, strict: bool) -> list[dict[str, Any]]:
             continue
         kind = classify_header(text)
         if kind is None:
-            # plain month header like "Nov-26" -> treat as customer schedule
             kind = "schedule" if month_from_text(text) else None
         if kind:
             month_cols.append((j, mk, kind))
 
-    if strict and not month_cols:
-        return []
-    # ---- Rows ---------------------------------------------------------
+    if not month_cols:
+        info.update(status="skipped", reason="No month columns (e.g. Apr'26 schedule / Dispatch QTY) were found")
+        return [], info
+    info["months"] = sorted({mk for _, mk, _ in month_cols})
+
+    values = raw.to_numpy(dtype=object)
+
     def cell(row, j):
         return row[j] if j is not None and j < len(row) else None
 
     parsed: list[dict[str, Any]] = []
-    for r in range(header_idx + 1, len(raw)):
-        row = raw.iloc[r].values
+    for r in range(header_idx + 1, len(values)):
+        row = values[r]
         customer = clean_text(cell(row, c_cust))
         part_no = clean_text(cell(row, c_part))
         if not customer and not part_no:
@@ -225,19 +284,42 @@ def _parse_sheet(raw: pd.DataFrame, strict: bool) -> list[dict[str, Any]]:
             "monthly_dispatches": dispatches,
         })
 
-    return parsed
+    return parsed, info
 
-def parse_schedule_workbook(file_bytes: bytes, filename: str) -> list[dict[str, Any]]:
-    """Read every sheet and merge them: one row per (customer, part), months from all sheets combined."""
+
+def parse_schedule_workbook_with_report(
+    file_bytes: bytes, filename: str
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Read every sheet and merge them: one row per (customer, part), months from all sheets combined.
+    Also returns a report describing what was read, what was skipped and anything suspicious."""
     sheets = _read_all_sheets(file_bytes, filename)
     strict = len(sheets) > 1
 
     merged: dict[tuple[str, str, int], dict[str, Any]] = {}
     order: list[tuple[str, str, int]] = []
+    sheet_reports: list[dict[str, Any]] = []
+    warnings: list[str] = []
+    month_sheets: dict[str, list[str]] = {}
 
-    for _sheet_name, raw in sheets:
+    for sheet_name, raw in sheets:
+        rows, info = _parse_sheet(raw, strict)
+        sheet_reports.append({
+            "name": sheet_name, "status": info["status"], "rows": len(rows),
+            "months": info["months"], "reason": info["reason"],
+        })
+        if info["status"] == "skipped":
+            if info["reason"] != "Sheet is empty":
+                warnings.append(f"Sheet '{sheet_name}' was skipped: {info['reason']}.")
+            continue
+        if info["truncated"]:
+            warnings.append(
+                f"Sheet '{sheet_name}' has more than {MAX_SHEET_ROWS:,} rows; only the first {MAX_SHEET_ROWS:,} were read."
+            )
+        for mk in info["months"]:
+            month_sheets.setdefault(mk, []).append(sheet_name)
+
         seen: dict[tuple[str, str], int] = {}
-        for item in _parse_sheet(raw, strict):
+        for item in rows:
             base = (item["customer"].lower(), item["part_no"].lower())
             n = seen.get(base, 0)  # a part listed twice on one sheet stays two rows
             seen[base] = n + 1
@@ -260,4 +342,28 @@ def parse_schedule_workbook(file_bytes: bytes, filename: str) -> list[dict[str, 
     result = [merged[k] for k in order]
     for i, item in enumerate(result, 1):
         item["serial_no"] = str(i)
-    return result
+
+    for mk, names in sorted(month_sheets.items()):
+        if len(names) > 1:
+            warnings.append(
+                f"{_month_label(mk)} appears on {len(names)} sheets ({', '.join(names)}); "
+                "the values from the last of them were used."
+            )
+    no_part = sum(1 for r in result if not r["part_no"])
+    no_cust = sum(1 for r in result if not r["customer"])
+    if no_part:
+        warnings.append(f"{no_part} row(s) have no Part No.")
+    if no_cust:
+        warnings.append(f"{no_cust} row(s) have no Customer name.")
+
+    report = {
+        "sheets": sheet_reports,
+        "rows": len(result),
+        "months": sorted(month_sheets.keys()),
+        "warnings": warnings,
+    }
+    return result, report
+
+
+def parse_schedule_workbook(file_bytes: bytes, filename: str) -> list[dict[str, Any]]:
+    return parse_schedule_workbook_with_report(file_bytes, filename)[0]
