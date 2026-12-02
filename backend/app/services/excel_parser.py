@@ -101,31 +101,37 @@ def to_number(val: Any) -> int:
         return 0
 
 
-def _read_raw(file_bytes: bytes, filename: str) -> pd.DataFrame:
-    """Read the whole sheet with no header and no type guessing."""
+def _read_all_sheets(file_bytes: bytes, filename: str) -> list[tuple[str, pd.DataFrame]]:
+    """Read every sheet of the workbook with no header and no type guessing."""
     if filename.lower().endswith(".csv"):
-        return pd.read_csv(
+        df = pd.read_csv(
             BytesIO(file_bytes), header=None, dtype=object,
             encoding_errors="replace", skip_blank_lines=False,
         )
-    return pd.read_excel(BytesIO(file_bytes), header=None, dtype=object)
+        return [("csv", df)]
+    sheets = pd.read_excel(BytesIO(file_bytes), header=None, dtype=object, sheet_name=None)
+    return [(str(name), df) for name, df in sheets.items()]
 
 
-def _find_header_row(raw: pd.DataFrame) -> int:
+def _find_header_row(raw: pd.DataFrame) -> int | None:
     for idx in range(min(len(raw), 30)):
         row_text = " ".join(clean_text(v).lower() for v in raw.iloc[idx].values if not _is_blank(v))
         if "part" in row_text and ("customer" in row_text or "line" in row_text):
             return idx
-    return 0
+    return None
 
 
-def parse_schedule_workbook(file_bytes: bytes, filename: str) -> list[dict[str, Any]]:
-    raw = _read_raw(file_bytes, filename)
+def _parse_sheet(raw: pd.DataFrame, strict: bool) -> list[dict[str, Any]]:
+    """Parse one sheet. In strict mode (multi-sheet files) sheets that are not schedules are skipped."""
     raw = raw.dropna(how="all").reset_index(drop=True)
     if raw.empty:
         return []
 
     header_idx = _find_header_row(raw)
+    if header_idx is None:
+        if strict:
+            return []
+        header_idx = 0
     headers = list(raw.iloc[header_idx].values)
     ncols = len(headers)
 
@@ -176,6 +182,8 @@ def parse_schedule_workbook(file_bytes: bytes, filename: str) -> list[dict[str, 
         if kind:
             month_cols.append((j, mk, kind))
 
+    if strict and not month_cols:
+        return []
     # ---- Rows ---------------------------------------------------------
     def cell(row, j):
         return row[j] if j is not None and j < len(row) else None
@@ -218,3 +226,38 @@ def parse_schedule_workbook(file_bytes: bytes, filename: str) -> list[dict[str, 
         })
 
     return parsed
+
+def parse_schedule_workbook(file_bytes: bytes, filename: str) -> list[dict[str, Any]]:
+    """Read every sheet and merge them: one row per (customer, part), months from all sheets combined."""
+    sheets = _read_all_sheets(file_bytes, filename)
+    strict = len(sheets) > 1
+
+    merged: dict[tuple[str, str, int], dict[str, Any]] = {}
+    order: list[tuple[str, str, int]] = []
+
+    for _sheet_name, raw in sheets:
+        seen: dict[tuple[str, str], int] = {}
+        for item in _parse_sheet(raw, strict):
+            base = (item["customer"].lower(), item["part_no"].lower())
+            n = seen.get(base, 0)  # a part listed twice on one sheet stays two rows
+            seen[base] = n + 1
+            key = (base[0], base[1], n)
+
+            if key not in merged:
+                merged[key] = item
+                order.append(key)
+                continue
+
+            cur = merged[key]
+            # if two sheets contain the same month, the later sheet wins; other months are kept
+            for field in ("monthly_schedules", "monthly_commitments", "monthly_dispatches"):
+                cur[field].update(item[field])
+            for field in ("customer", "customer_group", "customer_code",
+                          "customer_part_no", "line", "product_description"):
+                if item[field]:
+                    cur[field] = item[field]
+
+    result = [merged[k] for k in order]
+    for i, item in enumerate(result, 1):
+        item["serial_no"] = str(i)
+    return result
