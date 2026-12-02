@@ -1782,7 +1782,7 @@ const analysisAvailableMonths = useMemo(() => {
           </span>
         </div>
 
-        <div className="overflow-x-auto" data-trend-scroll>
+        <div className="overflow-x-auto pb-3" data-trend-scroll>
           <div className="relative flex items-stretch gap-3 pt-2" style={{ minWidth: chartMinWidth }}>
             {/* Y-Axis ticks */}
             <div className="sticky left-0 z-20 bg-white flex h-44 w-11 shrink-0 flex-col justify-between pb-1 text-right text-[11px] font-medium text-slate-400">
@@ -1833,7 +1833,7 @@ const analysisAvailableMonths = useMemo(() => {
                       disabled={!pt.hasData}
                       data-trend-sel={isSel ? "true" : undefined}
                       onClick={() => pt.hasData && refreshData({ preferredMonth: pt.month })}
-                      className={`group relative flex flex-col items-center rounded-lg px-1 pt-0 pb-2 text-center transition  ${fyStart && idx > 0 ? "rounded-l-none border-l border-l-slate-300" : ""}${
+                      className={`group relative flex flex-col items-center rounded-lg px-1 pt-0 pb-2 text-center transition  ${
                         isSel
                           ? "bg-sky-50/90"
                           : pt.hasData
@@ -1881,6 +1881,13 @@ const analysisAvailableMonths = useMemo(() => {
                             </div>
                           </div>
                         </div>
+                      )}
+
+                      {fyStart && idx > 0 && (
+                        <span
+                          aria-hidden
+                          className="pointer-events-none absolute top-2 bottom-1 left-0 w-px bg-slate-300"
+                        />
                       )}
 
                       <div className="flex h-44 items-end justify-center gap-1">
@@ -2180,7 +2187,7 @@ const analysisAvailableMonths = useMemo(() => {
       if (tag === "SELECT" && /^[certum0-9/?\[\]]$/i.test(e.key)) {
         e.preventDefault();
       }
-      
+
       // Esc works everywhere, even while typing
       if (e.key === "Escape" && editUser && !showShortcuts) {
         if (!editSaving) setEditUser(null);
