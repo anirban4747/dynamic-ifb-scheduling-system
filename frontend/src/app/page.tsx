@@ -108,6 +108,18 @@ function getPlantLabel(customer: string, company: string): string {
   return parts.length > 1 ? parts.slice(1).join(",").trim() || raw : raw;
 }
 
+// Financial year runs April to March. "2026-08" -> "2026", "2027-02" -> "2026"
+function fyStartOf(ym: string): string {
+  if (!/^\d{4}-\d{2}$/.test(ym)) return ym.slice(0, 4);
+  const [y, m] = ym.split("-").map(Number);
+  return String(m >= 4 ? y : y - 1);
+}
+
+function fyLabelOf(startYear: string): string {
+  const y = Number(startYear);
+  return `FY ${y}-${String((y + 1) % 100).padStart(2, "0")}`;
+}
+
 function shiftMonthKey(ym: string, offset: number): string {
   if (!/^\d{4}-\d{2}$/.test(ym)) return ym;
   const [y, m] = ym.split("-").map(Number);
@@ -397,6 +409,7 @@ export default function Home() {
   const [lineSortDir, setLineSortDir] = useState<"asc" | "desc">("desc");
   const [matrixMetric, setMatrixMetric] = useState<"fill" | "shortfall">("fill");
   const [expandedCompanies, setExpandedCompanies] = useState<Set<string>>(new Set());
+  const [trendAnchor, setTrendAnchor] = useState<string | null>(null);
   const [scopeActiveIdx, setScopeActiveIdx] = useState<number>(-1);
   const [showShortcuts, setShowShortcuts] = useState<boolean>(false);
 
@@ -475,8 +488,15 @@ export default function Home() {
         setAnalytics(data);
         setScheduleRows(rows);
         setSelectedMonth(data.selectedMonth);
-        setSelectedYear(data.selectedMonth.slice(0, 4));
-        setTrendYear(data.selectedMonth.slice(0, 4));
+        if (opts?.preferredMonth !== undefined) {
+          // picking a month re-centres the chart on it; the C reset passes "" to go back to the default
+          setTrendAnchor(opts.preferredMonth ? data.selectedMonth : null);
+        } else if (opts?.preferredSource !== undefined && opts.preferredSource !== selectedSource) {
+          // switching or uploading a sheet goes back to the latest 6 months
+          setTrendAnchor(null);
+        }
+        setSelectedYear(fyStartOf(data.selectedMonth));
+        setTrendYear(fyStartOf(data.selectedMonth));
       } catch (err: unknown) {
         setError(err instanceof Error ? err.message : "Failed to load schedule data.");
       } finally {
@@ -657,8 +677,13 @@ export default function Home() {
 
   const monthsForYear = useMemo(() => {
     const months = analytics?.availableMonths || [];
-    return months.filter((m) => m.startsWith(`${selectedYear}-`));
+    return months.filter((m) => fyStartOf(m) === selectedYear);
   }, [analytics, selectedYear]);
+
+  const availableFYs = useMemo(() => {
+    const months = analytics?.availableMonths || [];
+    return [...new Set(months.map((m) => fyStartOf(m)))].sort();
+  }, [analytics]);
 
   // Schedule trio totals across monthlyTrend or partRows
   const scheduleTrio = useMemo(() => {
@@ -1443,7 +1468,7 @@ const analysisAvailableMonths = useMemo(() => {
       .sort();
 
     // FY year-to-date: from April up to the selected month
-    const ytdMonths = out.months.filter((m) => m <= sel);
+    const ytdMonths = out.months; // whole financial year
     for (const co of companySet) {
       for (const mk of ytdMonths) {
         const c = cells.get(`${co}||${mk}`);
@@ -1707,7 +1732,7 @@ const analysisAvailableMonths = useMemo(() => {
     let visiblePoints = points;
     if (range === "12") {
       visiblePoints = Array.from({ length: 12 }, (_, idx) => {
-        const mk = `${trendYear}-${String(idx + 1).padStart(2, "0")}`;
+        const mk = shiftMonthKey(`${trendYear}-04`, idx);
         return (
           byMonth.get(mk) || {
             month: mk,
@@ -1721,13 +1746,24 @@ const analysisAvailableMonths = useMemo(() => {
         );
       });
     } else if (range === "6") {
-      visiblePoints = points.slice(-6);
+      const WINDOW = 6;
+      const anchorIdx = trendAnchor ? points.findIndex((p) => p.month === trendAnchor) : -1;
+      if (anchorIdx < 0 || points.length <= WINDOW) {
+        // default (or fewer than 6 months in the sheet): latest months, however many exist
+        visiblePoints = points.slice(-WINDOW);
+      } else {
+        // chosen month becomes the 4th bar; near either end of the sheet the window stops at the first/last month
+        const start = Math.min(Math.max(0, anchorIdx - 3), points.length - WINDOW);
+        visiblePoints = points.slice(start, start + WINDOW);
+      }
     }
 
     const rawMax = Math.max(1, ...visiblePoints.flatMap((p) => [p.demand, p.commitment, p.dispatched]));
     const axisMax = Math.ceil(rawMax / 50000) * 50000 || 100000;
     const axisMid = Math.round(axisMax / 2);
     const selectedPt = visiblePoints.find((p) => p.month === analytics?.selectedMonth);
+    const colMin = range === "all" && visiblePoints.length > 12 ? 68 : 52;
+    const chartMinWidth = Math.max(640, 56 + visiblePoints.length * (colMin + 6));
 
     return (
       <div>
@@ -1746,10 +1782,10 @@ const analysisAvailableMonths = useMemo(() => {
           </span>
         </div>
 
-        <div className="overflow-x-auto">
-          <div className="relative flex min-w-[640px] items-stretch gap-3 pt-2">
+        <div className="overflow-x-auto" data-trend-scroll>
+          <div className="relative flex items-stretch gap-3 pt-2" style={{ minWidth: chartMinWidth }}>
             {/* Y-Axis ticks */}
-            <div className="flex h-44 w-11 shrink-0 flex-col justify-between pb-1 text-right text-[11px] font-medium text-slate-400">
+            <div className="sticky left-0 z-20 bg-white flex h-44 w-11 shrink-0 flex-col justify-between pb-1 text-right text-[11px] font-medium text-slate-400">
               <span>{formatAxisTick(axisMax)}</span>
               <span>{formatAxisTick(axisMid)}</span>
               <span>0</span>
@@ -1765,13 +1801,14 @@ const analysisAvailableMonths = useMemo(() => {
 
               <div
                 className="relative grid gap-1.5"
-                style={{ gridTemplateColumns: `repeat(${Math.max(1, visiblePoints.length)}, minmax(52px, 1fr))` }}
+                style={{ gridTemplateColumns: `repeat(${Math.max(1, visiblePoints.length)}, minmax(${colMin}px, 1fr))` }}
               >
                 {visiblePoints.map((pt, idx) => {
                   const dPct = pt.demand > 0 ? Math.max(3, Math.min(100, (pt.demand / axisMax) * 100)) : 0;
                   const cPct = pt.commitment > 0 ? Math.max(3, Math.min(100, (pt.commitment / axisMax) * 100)) : 0;
                   const pPct = pt.dispatched > 0 ? Math.max(3, Math.min(100, (pt.dispatched / axisMax) * 100)) : 0;
                   const isSel = pt.month === analytics?.selectedMonth;
+                  const fyStart = range === "all" && pt.month.slice(5) === "04";
                   const fill = pt.fillRate;
                   const chipClass =
                     fill === null
@@ -1794,8 +1831,9 @@ const analysisAvailableMonths = useMemo(() => {
                       key={pt.month}
                       type="button"
                       disabled={!pt.hasData}
+                      data-trend-sel={isSel ? "true" : undefined}
                       onClick={() => pt.hasData && refreshData({ preferredMonth: pt.month })}
-                      className={`group relative flex flex-col items-center rounded-lg px-1 pt-0 pb-2 text-center transition ${
+                      className={`group relative flex flex-col items-center rounded-lg px-1 pt-0 pb-2 text-center transition  ${fyStart && idx > 0 ? "rounded-l-none border-l border-l-slate-300" : ""}${
                         isSel
                           ? "bg-sky-50/90"
                           : pt.hasData
@@ -1860,6 +1898,11 @@ const analysisAvailableMonths = useMemo(() => {
                       <span className={`mt-1 rounded-full px-2 py-0.5 text-[11px] font-bold ${chipClass}`}>
                         {fill !== null ? `${fill.toFixed(1)}%` : "–"}
                       </span>
+                      {range === "all" && (fyStart || idx === 0) && (
+                        <span className="mt-1.5 text-[9px] font-bold tracking-wide text-slate-400">
+                          {fyLabelOf(fyStartOf(pt.month))}
+                        </span>
+                      )}
                     </button>
                   );
                 })}
@@ -2029,6 +2072,24 @@ const analysisAvailableMonths = useMemo(() => {
     });
   }, [auditActiveIdx, auditDropdownOpen, auditMenuData]);
 
+  // Keep the selected month in view when the trend chart is wider than its panel
+  useEffect(() => {
+    const id = requestAnimationFrame(() => {
+      document.querySelectorAll<HTMLElement>("[data-trend-scroll]").forEach((box) => {
+        if (box.scrollWidth <= box.clientWidth + 1) return;
+        const sel = box.querySelector<HTMLElement>("[data-trend-sel]");
+        if (!sel) return;
+        const b = box.getBoundingClientRect();
+        const s = sel.getBoundingClientRect();
+        box.scrollTo({
+          left: box.scrollLeft + (s.left - b.left) - (b.width / 2 - s.width / 2),
+          behavior: "smooth",
+        });
+      });
+    });
+    return () => cancelAnimationFrame(id);
+  }, [selectedMonth, trendRange, activeTab, analysisAvailableMonths.length]);
+
   // Highlight the arrow-selected suggestion in the scope dropdown
   useEffect(() => {
     const root = scopeDropdownRef.current;
@@ -2111,11 +2172,15 @@ const analysisAvailableMonths = useMemo(() => {
       const inputType = tag === "INPUT" ? (el as HTMLInputElement).type : "";
       const isTyping =
         tag === "TEXTAREA" ||
-        tag === "SELECT" ||
         !!el?.isContentEditable ||
         (tag === "INPUT" && !["checkbox", "radio", "button", "submit", "file"].includes(inputType));
       const isAdmin = String(currentUser?.role || "").toLowerCase() === "admin";
 
+      // A focused dropdown shouldn't swallow shortcuts, and shortcut keys shouldn't change its value
+      if (tag === "SELECT" && /^[certum0-9/?\[\]]$/i.test(e.key)) {
+        e.preventDefault();
+      }
+      
       // Esc works everywhere, even while typing
       if (e.key === "Escape" && editUser && !showShortcuts) {
         if (!editSaving) setEditUser(null);
@@ -2231,8 +2296,16 @@ const analysisAvailableMonths = useMemo(() => {
       }
     };
 
+    const blurSelectAfterChange = (e: Event) => {
+      const t = e.target as HTMLElement | null;
+      if (t && t.tagName === "SELECT") (t as HTMLSelectElement).blur();
+    };
     window.addEventListener("keydown", handler);
-    return () => window.removeEventListener("keydown", handler);
+    document.addEventListener("change", blurSelectAfterChange);
+    return () => {
+      window.removeEventListener("keydown", handler);
+      document.removeEventListener("change", blurSelectAfterChange);
+    };
   });
 
   if (!authReady) return null;
@@ -2576,15 +2649,15 @@ const analysisAvailableMonths = useMemo(() => {
                       onChange={(e) => {
                         const y = e.target.value;
                         setSelectedYear(y);
-                        const match = (analytics?.availableMonths || []).filter((m) => m.startsWith(`${y}-`));
+                        const match = (analytics?.availableMonths || []).filter((m) => fyStartOf(m) === y);
                         if (match.length) refreshData({ preferredMonth: match[match.length - 1] });
                       }}
                       className="rounded-md border border-slate-300 bg-slate-50 px-2.5 py-1.5 text-xs font-semibold text-slate-900 transition focus:border-blue-500 focus:ring-2 focus:ring-blue-500/15 focus:outline-none"
                     >
-                      {availableYears.length ? (
-                        availableYears.map((y) => <option key={y} value={y}>{y}</option>)
+                      {availableFYs.length ? (
+                        availableFYs.map((y) => <option key={y} value={y}>{fyLabelOf(y)}</option>)
                       ) : (
-                        <option value="2026">2026</option>
+                        <option value="2026">FY 2026-27</option>
                       )}
                     </select>
                   </label>
@@ -2718,7 +2791,7 @@ const analysisAvailableMonths = useMemo(() => {
                 <div className="mb-3 flex items-center justify-between">
                   <div>
                     <h3 className="text-base font-bold">6-Month Trend</h3>
-                    <p className="text-xs text-slate-500">Click a month to switch the dashboard to it. The chip is dispatched ÷ commitment.</p>
+                    <p className="text-xs text-slate-500">Shows the latest 6 months. Click a month to select it and centre the chart on it. The chip is dispatched ÷ commitment.</p>
                   </div>
                   <button
                     type="button"
@@ -2737,7 +2810,7 @@ const analysisAvailableMonths = useMemo(() => {
                   <div>
                     <h3 className="text-base font-bold">Company Fill Rate by Month</h3>
                     <p className="text-xs text-slate-500">
-                      Dispatched ÷ commitment per company, {companyMonthHeatmap.fyLabel || "this financial year"}. Small arrows show the change in points vs the previous month. Click a month to switch the dashboard to it.
+                      {companyMonthHeatmap.fyLabel || "Financial year"} (April to March), showing only the months present in the selected sheet. FY YTD is total dispatched ÷ total committed across those months. Change the Year at the top to view another financial year. Small arrows show the change vs the previous month.
                     </p>
                   </div>
                   <div className="flex flex-wrap items-center gap-3 text-[11px] text-slate-600">
@@ -2776,6 +2849,9 @@ const analysisAvailableMonths = useMemo(() => {
                           ))}
                           <th className="sticky top-0 z-20 whitespace-nowrap border-b border-l border-slate-200 bg-slate-100 px-3 py-2.5">
                             FY YTD
+                            <div className="text-[9px] font-medium normal-case text-slate-400">
+                              {formatQuoteMonth(companyMonthHeatmap.months[0])}–{formatQuoteMonth(companyMonthHeatmap.months[companyMonthHeatmap.months.length - 1])}
+                            </div>
                           </th>
                         </tr>
                       </thead>
@@ -3261,7 +3337,13 @@ const analysisAvailableMonths = useMemo(() => {
                   <div>
                     <h3 className="text-base font-bold">Monthly Trend</h3>
                     <p className="text-xs text-slate-500">
-                      {analysisScopeLabel} · {trendRange === "12" ? `Jan'${trendYear.slice(-2)} to Dec'${trendYear.slice(-2)}` : "Uploaded months"}. Hover a month for details; click to select it.
+                      {analysisScopeLabel} ·{" "}
+                      {trendRange === "12"
+                        ? `Apr'${trendYear.slice(-2)} to Mar'${String((Number(trendYear) + 1) % 100).padStart(2, "0")}`
+                        : trendRange === "all"
+                          ? "All uploaded months, scroll sideways for more"
+                          : "6-month window"}
+                      . Hover a month for details; click to select it.
                     </p>
                   </div>
                   <div className="flex flex-wrap items-center gap-3 text-xs">
@@ -3285,8 +3367,8 @@ const analysisAvailableMonths = useMemo(() => {
                       }}
                       className="rounded border border-slate-300 bg-white px-2 py-1 font-semibold text-slate-800"
                     >
-                      {(availableYears.length ? availableYears : ["2026"]).map((y) => (
-                        <option key={y} value={y}>{y}</option>
+                      {(availableFYs.length ? availableFYs : ["2026"]).map((y) => (
+                        <option key={y} value={y}>{fyLabelOf(y)}</option>
                       ))}
                     </select>
                     <label className="font-semibold text-slate-600">
