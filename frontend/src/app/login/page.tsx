@@ -1,8 +1,18 @@
 "use client";
 
-import { useEffect, useState } from "react";
-import { useRouter } from "next/navigation";
+import { Suspense, useEffect, useState } from "react";
+import { useRouter, useSearchParams } from "next/navigation";
 import { fetchCurrentUser, loginUser } from "@/lib/api";
+
+function TimeoutNotice() {
+  const params = useSearchParams();
+  if (params.get("reason") !== "timeout") return null;
+  return (
+    <div className="mt-4 rounded-lg border border-amber-200 bg-amber-50 px-3.5 py-2.5 text-xs font-semibold text-amber-800">
+      Your session timed out after 30 minutes of inactivity. Please sign in again.
+    </div>
+  );
+}
 
 export default function LoginPage() {
   const router = useRouter();
@@ -83,7 +93,9 @@ export default function LoginPage() {
           <p className="mt-1 text-sm text-slate-500">
             Enter your credentials to access production schedules, analytics, and dispatch reports.
           </p>
-
+          <Suspense fallback={null}>
+            <TimeoutNotice />
+          </Suspense>
           {error && (
             <div className="mt-4 rounded-lg border border-red-200 bg-red-50 px-3.5 py-2.5 text-xs font-semibold text-red-700">
               {error}

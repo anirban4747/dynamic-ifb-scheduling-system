@@ -1,10 +1,10 @@
 ﻿from sqlalchemy import inspect, text
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.gzip import GZipMiddleware
 from app.config import settings
 from app.db import Base, engine
 from app import models  # noqa: F401
-from app.models import AuditLog, PortalUser, ScheduleRow, ScheduleSnapshot
 from app.routers import auth_audit, schedules
 
 Base.metadata.create_all(bind=engine)
@@ -44,6 +44,7 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+app.add_middleware(GZipMiddleware, minimum_size=1000)
 app.include_router(schedules.router)
 app.include_router(auth_audit.router)
 

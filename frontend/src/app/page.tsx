@@ -308,17 +308,21 @@ function EditableQty({
   );
 }
 
+function Clock() {
+  const [text, setText] = useState<string>("--:--:--");
+  useEffect(() => {
+    const tick = () => setText(new Date().toLocaleTimeString("en-IN", { hour12: false }));
+    tick();
+    const id = setInterval(tick, 1000);
+    return () => clearInterval(id);
+  }, []);
+  return <div className="rounded bg-black/25 px-3 py-1 font-mono text-xs text-slate-200">{text}</div>;
+}
+
 export default function Home() {
   const [activeTab, setActiveTab] = useState<TabKey>("dashboard");
   const router = useRouter();
   const [authReady, setAuthReady] = useState<boolean>(false);
-  const [clockText, setClockText] = useState<string>("--:--:--");
-  useEffect(() => {
-    const params = new URLSearchParams(window.location.search);
-    if (params.get("reason") === "timeout") {
-      setError("Your session timed out after 30 minutes of inactivity. Please sign in again.");
-    }
-  }, []);
 
   const [snapshots, setSnapshots] = useState<SnapshotItem[]>([]);
   const [selectedSource, setSelectedSource] = useState<string>("__ALL__");
@@ -374,7 +378,7 @@ export default function Home() {
   // Upload tab controls
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
-  const [snapshotDate, setSnapshotDate] = useState<string>("");
+  const [snapshotDate, setSnapshotDate] = useState<string>(() => new Date().toISOString().slice(0, 10));
   const [uploading, setUploading] = useState<boolean>(false);
   const [uploadReport, setUploadReport] = useState<UploadReport | null>(null);
 
@@ -415,14 +419,6 @@ export default function Home() {
   const [scopeActiveIdx, setScopeActiveIdx] = useState<number>(-1);
   const [showShortcuts, setShowShortcuts] = useState<boolean>(false);
 
-  useEffect(() => {
-    setSnapshotDate((prev) => prev || new Date().toISOString().slice(0, 10));
-    const updateClock = () =>
-      setClockText(new Date().toLocaleTimeString("en-IN", { hour12: false }));
-    updateClock();
-    const timer = setInterval(updateClock, 1000);
-    return () => clearInterval(timer);
-  }, []);
 
   const loadAdminUsers = useCallback(async (userArg?: PortalUserInfo | null) => {
     const u = userArg ?? currentUser;
@@ -451,6 +447,8 @@ export default function Home() {
     }
   }, [currentUser]);
 
+  const rowsSourceRef = useRef<string | null>(null); // which sheet the loaded rows belong to
+
   const refreshData = useCallback(
     async (opts?: {
       preferredSource?: string;
@@ -462,33 +460,43 @@ export default function Home() {
       setLoading(true);
       setError("");
       try {
-        const snaps = await fetchSnapshots();
-        setSnapshots(snaps);
-
         const baseSrc = opts?.preferredSource ?? selectedSource;
-        const nextSrc =
-          baseSrc === "__ALL__" || snaps.some((s) => s.snapshotId === baseSrc)
-            ? baseSrc
-            : "__ALL__";
-        setSelectedSource(nextSrc);
+        const wantCust = opts?.resetCustomer ? "ALL" : (opts?.preferredCustomer ?? selectedCustomer);
+        const wantMonth = opts?.preferredMonth !== undefined ? opts.preferredMonth : selectedMonth;
+        const wantTarget = opts?.preferredTarget ?? targetPercent;
 
-        const nextCust = opts?.resetCustomer ? "ALL" : (opts?.preferredCustomer ?? selectedCustomer);
-        const nextMonth = opts?.preferredMonth !== undefined ? opts.preferredMonth : selectedMonth;
-        const nextTarget = opts?.preferredTarget ?? targetPercent;
+        // The sheet list and the rows only change when the sheet changes or on an explicit refresh.
+        // Picking a month or customer needs only the analytics, so skip the other two calls.
+        const reloadSheet = !opts || opts.preferredSource !== undefined || rowsSourceRef.current !== baseSrc;
 
-        const [data, rows] = await Promise.all([
-          fetchAnalytics({
-            snapshotId: nextSrc,
-            customer: nextCust,
-            month: nextMonth || undefined,
-            target: nextTarget,
-          }),
-          fetchScheduleRows(nextSrc),
+        const [firstData, snaps, firstRows] = await Promise.all([
+          fetchAnalytics({ snapshotId: baseSrc, customer: wantCust, month: wantMonth || undefined, target: wantTarget }),
+          reloadSheet ? fetchSnapshots() : Promise.resolve(null),
+          reloadSheet ? fetchScheduleRows(baseSrc) : Promise.resolve(null),
         ]);
 
-        setSelectedCustomer(nextCust);
+        let data = firstData;
+        let rows = firstRows;
+        let src = baseSrc;
+        let cust = wantCust;
+        if (snaps && src !== "__ALL__" && !snaps.some((s) => s.snapshotId === src)) {
+          // the chosen sheet no longer exists: fall back to the latest one
+          src = "__ALL__";
+          cust = "ALL";
+          [data, rows] = await Promise.all([
+            fetchAnalytics({ snapshotId: src, customer: cust, month: wantMonth || undefined, target: wantTarget }),
+            fetchScheduleRows(src),
+          ]);
+        }
+
+        if (snaps) setSnapshots(snaps);
+        setSelectedSource(src);
+        setSelectedCustomer(cust);
         setAnalytics(data);
-        setScheduleRows(rows);
+        if (rows) {
+          setScheduleRows(rows);
+          rowsSourceRef.current = src;
+        }
         setSelectedMonth(data.selectedMonth);
         if (opts?.preferredMonth !== undefined) {
           // picking a month re-centres the chart on it; the C reset passes "" to go back to the default
@@ -691,10 +699,6 @@ export default function Home() {
     }
   }
 
-  const availableYears = useMemo(() => {
-    const months = analytics?.availableMonths || [];
-    return [...new Set(months.map((m) => m.slice(0, 4)))].sort();
-  }, [analytics]);
 
   const monthsForYear = useMemo(() => {
     const months = analytics?.availableMonths || [];
@@ -1960,29 +1964,28 @@ const analysisAvailableMonths = useMemo(() => {
 
   const auditScopeActive = auditScope.user !== null || auditScope.action !== null;
 
-  const visibleAuditLogs = useMemo(() => {
-    const tokens = auditScopeActive
-      ? []
-      : auditSearch.trim().toLowerCase().split(/\s+/).filter(Boolean);
-    return auditLogs.filter((l) => {
-      if (inspectSession) {
-        if (l.username !== inspectSession.username) return false;
-        const t = l.at ? new Date(l.at).getTime() : 0;
-        const start = new Date(inspectSession.signedInAt).getTime() - 2000;
-        const end =
-          inspectSession.status === "active"
-            ? Date.now() + 60000
-            : new Date(inspectSession.lastActiveAt).getTime() + 5000;
-        if (t < start || t > end) return false;
-      }
-      if (auditScope.user !== null && l.username !== auditScope.user) return false;
-      if (auditScope.action !== null && l.action !== auditScope.action) return false;
-      if (auditCategory !== "all" && l.category.toLowerCase() !== auditCategory) return false;
-      if (tokens.length === 0) return true;
-      const hay = `${l.username} ${l.role} ${l.category} ${l.action} ${humanizeAction(l.action)} ${l.summary}`.toLowerCase();
-      return tokens.every((t) => hay.includes(t));
-    });
-  }, [auditLogs, auditCategory, auditSearch, auditScope, auditScopeActive, inspectSession]);
+  const auditTokens = auditScopeActive
+    ? []
+    : auditSearch.trim().toLowerCase().split(/\s+/).filter(Boolean);
+
+  const visibleAuditLogs = auditLogs.filter((l) => {
+    if (inspectSession) {
+      if (l.username !== inspectSession.username) return false;
+      const t = l.at ? new Date(l.at).getTime() : 0;
+      const start = new Date(inspectSession.signedInAt).getTime() - 2000;
+      const end =
+        inspectSession.status === "active"
+          ? Infinity
+          : new Date(inspectSession.lastActiveAt).getTime() + 5000;
+      if (t < start || t > end) return false;
+    }
+    if (auditScope.user !== null && l.username !== auditScope.user) return false;
+    if (auditScope.action !== null && l.action !== auditScope.action) return false;
+    if (auditCategory !== "all" && l.category.toLowerCase() !== auditCategory) return false;
+    if (auditTokens.length === 0) return true;
+    const hay = `${l.username} ${l.role} ${l.category} ${l.action} ${humanizeAction(l.action)} ${l.summary}`.toLowerCase();
+    return auditTokens.every((t) => hay.includes(t));
+  });
 
   // Options for the Logs search dropdown
   const auditMenuData = useMemo(() => {
@@ -2375,7 +2378,7 @@ const analysisAvailableMonths = useMemo(() => {
           >
             ?
           </button>
-          <div className="rounded bg-black/25 px-3 py-1 font-mono text-xs text-slate-200">{clockText}</div>
+          <Clock />
           {currentUser && (
             <div className="inline-flex items-center gap-2 rounded-full border border-white/15 bg-white/10 py-1 pr-1.5 pl-3 text-xs font-medium">
               <span>
@@ -2718,7 +2721,7 @@ const analysisAvailableMonths = useMemo(() => {
                         const v = Number(e.target.value);
                         if (v >= 1 && v <= 100) {
                           setTargetPercent(v);
-                          refreshData({ preferredTarget: v });
+                          
                         }
                       }}
                       className="w-14 rounded-md border border-slate-300 bg-white px-2 py-1 text-xs font-semibold text-slate-900 transition focus:border-blue-500 focus:ring-2 focus:ring-blue-500/15 focus:outline-none"
@@ -3410,7 +3413,7 @@ const analysisAvailableMonths = useMemo(() => {
                           const v = Number(e.target.value);
                           if (v >= 1 && v <= 100) {
                             setTargetPercent(v);
-                            refreshData({ preferredTarget: v });
+                            
                           }
                         }}
                         className="w-14 rounded border border-slate-300 px-2 py-1 text-slate-900 transition focus:border-blue-500 focus:ring-2 focus:ring-blue-500/15 focus:outline-none"

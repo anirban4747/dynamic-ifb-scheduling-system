@@ -1,6 +1,5 @@
 ﻿from datetime import datetime, timedelta, timezone
 import math
-import os
 from uuid import uuid4
 import bcrypt
 import jwt
@@ -463,74 +462,6 @@ def update_user(
     )
     return {"user": _user_payload(target)}
 
-@router.patch("/users/{user_id}")
-def update_user(
-    user_id: str,
-    body: UpdateUserRequest,
-    authorization: str | None = Header(default=None),
-    current_user: PortalUser = Depends(get_current_user),
-    db: Session = Depends(get_db),
-):
-    if current_user.role != "admin":
-        raise HTTPException(status_code=403, detail="Admin privileges required.")
-    target = db.query(PortalUser).filter(PortalUser.id == user_id).first()
-    if not target:
-        raise HTTPException(status_code=404, detail="User not found.")
-
-    is_self = target.id == current_user.id
-    now = datetime.now(timezone.utc)
-    changes: list[str] = []
-    revoke = False
-
-    if body.name is not None:
-        new_name = body.name.strip() or target.username
-        if new_name != (target.name or target.username):
-            target.name = new_name
-            changes.append("name updated")
-
-    if body.role is not None and body.role != target.role:
-        if body.role not in {"admin", "planner"}:
-            raise HTTPException(status_code=400, detail="Role must be admin or planner.")
-        if is_self:
-            raise HTTPException(status_code=400, detail="You cannot change your own role.")
-        changes.append(f"role {target.role} → {body.role}")
-        target.role = body.role
-
-    if body.is_active is not None and body.is_active != (target.is_active is not False):
-        if is_self:
-            raise HTTPException(status_code=400, detail="You cannot disable your own account.")
-        target.is_active = body.is_active
-        changes.append("account enabled" if body.is_active else "account disabled")
-        if not body.is_active:
-            revoke = True
-
-    if body.password:
-        if len(body.password) < 6:
-            raise HTTPException(status_code=400, detail="Password must be at least 6 characters.")
-        target.password_hash = hash_password(body.password)
-        target.failed_attempts = 0
-        target.locked_until = None
-        changes.append("password reset")
-        revoke = True
-
-    if body.unlock:
-        lu = _aware(target.locked_until)
-        if (lu and lu > now) or (target.failed_attempts or 0) > 0:
-            target.failed_attempts = 0
-            target.locked_until = None
-            changes.append("unlocked / failed attempts cleared")
-
-    if not changes:
-        return {"user": _user_payload(target)}
-
-    if revoke:
-        _revoke_user_sessions(db, target.id, keep_sid=_extract_sid(authorization) if is_self else None)
-    db.commit()
-    record_audit(
-        db, current_user.username, current_user.role, "USER_UPDATE",
-        f"Updated user {target.username}: " + "; ".join(changes), "admin",
-    )
-    return {"user": _user_payload(target)}
     
 @router.delete("/users/{user_id}")
 def delete_user(
