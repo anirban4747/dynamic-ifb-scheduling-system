@@ -55,7 +55,25 @@ export type ScheduleRowItem = {
   monthlyDispatches: Record<string, number>;
 };
 
+export type UploadMerge = {
+  mode: "auto" | "merge" | "fresh";
+  applied: boolean;
+  reason?: string;
+  overlap?: number;
+  baseFilename?: string;
+  matched?: number;
+  added?: number;
+  carried?: number;
+  scheduleChanged?: number;
+  commitmentChanged?: number;
+  dispatchChanged?: number;
+  dispatchKept?: number;
+  newMonths?: string[];
+  monthsAfter?: string[];
+};
+
 export type UploadReport = {
+  merge?: UploadMerge;
   rows: number;
   months: string[];
   warnings: string[];
@@ -318,10 +336,12 @@ export async function fetchAnalytics(params: {
 
 export async function uploadScheduleWorkbook(
   file: File,
-  snapshotDate?: string
+  snapshotDate?: string,
+  mergeMode: "auto" | "merge" | "fresh" = "auto"
 ): Promise<{ snapshotId: string; filename: string; snapshotDate: string; rowCount: number; report: UploadReport }> {
   const formData = new FormData();
   formData.append("file", file);
+  formData.append("merge_mode", mergeMode);
   if (snapshotDate) {
     formData.append("snapshot_date", snapshotDate);
   }
@@ -380,4 +400,81 @@ export async function downloadSnapshot(snapshotId: string, filename: string): Pr
   a.download = filename;
   a.click();
   URL.revokeObjectURL(url);
+}
+
+export type RevisionMetric = "schedule" | "commitment" | "dispatch";
+
+export type RevisionUpload = {
+  snapshotId: string;
+  filename: string;
+  snapshotDate: string;
+  uploadedAt: string;
+  total?: number | null;
+};
+
+export type RevisionMonth = {
+  month: string;
+  firstUpload: number;
+  changedParts: number;
+  netChange: number;
+};
+
+export type RevisionDelta = {
+  first: number;
+  previous: number | null;
+  latest: number;
+  deltaPrev: number | null;
+  deltaFirst: number | null;
+};
+
+export type RevisionPart = RevisionDelta & {
+  customer: string;
+  company: string;
+  partNo: string;
+  line: string;
+  values: (number | null)[];
+  changes: number;
+  lastChange: number | null;
+  status: "up" | "down" | "same" | "new";
+};
+
+export type RevisionCompany = RevisionDelta & {
+  company: string;
+  parts: number;
+  values: (number | null)[];
+  partsUp: number;
+  partsDown: number;
+  partsNew: number;
+};
+
+export type RevisionSummary = RevisionDelta & {
+  totals: (number | null)[];
+  firstUpload: number;
+  isNewMonth: boolean;
+  partsUp: number;
+  partsDown: number;
+  partsNew: number;
+  partsSame: number;
+  inactiveParts: number;
+};
+
+export type RevisionsResponse = {
+  metric: RevisionMetric;
+  head: { snapshotId: string; filename: string } | null;
+  uploads: RevisionUpload[];
+  months: RevisionMonth[];
+  selectedMonth: string;
+  summary: RevisionSummary | null;
+  companies: RevisionCompany[];
+  parts: RevisionPart[];
+};
+
+export async function fetchRevisions(params: {
+  snapshotId: string;
+  month?: string;
+  metric: RevisionMetric;
+}): Promise<RevisionsResponse> {
+  const qs = new URLSearchParams({ snapshotId: params.snapshotId || "__ALL__", metric: params.metric });
+  if (params.month) qs.set("month", params.month);
+  return apiFetch<RevisionsResponse>(`/api/schedules/revisions?${qs.toString()}`);
 }
