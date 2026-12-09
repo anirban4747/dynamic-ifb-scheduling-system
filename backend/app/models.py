@@ -17,6 +17,7 @@ class ScheduleSnapshot(Base):
     snapshot_date = Column(String(32), nullable=False, index=True)
     uploaded_at = Column(DateTime(timezone=True), default=utc_now, nullable=False)
     row_count = Column(Integer, default=0, nullable=False)
+    parent_id = Column(String(64), nullable=True)  # the snapshot this one was merged into (None = separate dataset)
 
     rows = relationship("ScheduleRow", back_populates="snapshot", cascade="all, delete-orphan")
 

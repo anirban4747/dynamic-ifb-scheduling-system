@@ -5,7 +5,7 @@ from fastapi.middleware.gzip import GZipMiddleware
 from app.config import settings
 from app.db import Base, engine
 from app import models  # noqa: F401
-from app.routers import auth_audit, schedules
+from app.routers import auth_audit, revisions, schedules
 
 Base.metadata.create_all(bind=engine)
 
@@ -24,6 +24,16 @@ def _ensure_user_columns() -> None:
 
 
 _ensure_user_columns()
+
+def _ensure_snapshot_columns() -> None:
+    """create_all() never alters existing tables, so add the new column by hand (SQLite)."""
+    existing = {c["name"] for c in inspect(engine).get_columns("schedule_snapshots")}
+    if "parent_id" not in existing:
+        with engine.begin() as conn:
+            conn.execute(text("ALTER TABLE schedule_snapshots ADD COLUMN parent_id VARCHAR(64)"))
+
+
+_ensure_snapshot_columns()
 
 app = FastAPI(
     title=settings.app_name,
@@ -46,6 +56,7 @@ app.add_middleware(
 
 app.add_middleware(GZipMiddleware, minimum_size=1000)
 app.include_router(schedules.router)
+app.include_router(revisions.router)
 app.include_router(auth_audit.router)
 
 

@@ -46,6 +46,7 @@ def _snapshot_items(db: Session, snapshot_id: str) -> list[dict]:
 @router.post("/upload")
 async def upload_schedule_file(
     file: UploadFile = File(...),
+    snapshot_date: str | None = Form(default=None),
     merge_mode: str = Form(default="auto"),
     current_user: PortalUser = Depends(get_current_user),
     db: Session = Depends(get_db),
