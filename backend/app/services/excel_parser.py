@@ -241,6 +241,7 @@ def _parse_sheet(raw: pd.DataFrame, strict: bool) -> tuple[list[dict[str, Any]],
         info.update(status="skipped", reason="No month columns (e.g. Apr'26 schedule / Dispatch QTY) were found")
         return [], info
     info["months"] = sorted({mk for _, mk, _ in month_cols})
+    commit_months = {mk for _, mk, kind in month_cols if kind == "commit"}
 
     values = raw.to_numpy(dtype=object)
 
@@ -261,13 +262,21 @@ def _parse_sheet(raw: pd.DataFrame, strict: bool) -> tuple[list[dict[str, Any]],
         commitments: dict[str, int] = {}
         dispatches: dict[str, int] = {}
         buckets = {"schedule": schedules, "commit": commitments, "dispatch": dispatches}
+        blanks: dict[str, set[str]] = {"schedule": set(), "commit": set(), "dispatch": set()}
         for j, mk, kind in month_cols:
             b = buckets[kind]
             b[mk] = b.get(mk, 0) + to_number(row[j])
+            if _is_blank(row[j]) or clean_text(row[j]) in ("", "-"):
+                blanks[kind].add(mk)  # remembered so a later merge never treats an empty cell as a real 0
+            else:
+                blanks[kind].discard(mk)
 
         # If a sheet has no separate commitment columns, commitment = schedule
         for mk, v in schedules.items():
-            commitments.setdefault(mk, v)
+            if mk not in commitments:
+                commitments[mk] = v
+                if mk not in commit_months:
+                    blanks["commit"].add(mk)  # stand-in value, not a real commitment
 
         sl = clean_text(cell(row, c_sl)) or str(r - header_idx)
         parsed.append({
@@ -282,6 +291,7 @@ def _parse_sheet(raw: pd.DataFrame, strict: bool) -> tuple[list[dict[str, Any]],
             "monthly_schedules": schedules,
             "monthly_commitments": commitments,
             "monthly_dispatches": dispatches,
+            "blank_cells": {k: sorted(v) for k, v in blanks.items()},
         })
 
     return parsed, info
@@ -338,6 +348,12 @@ def parse_schedule_workbook_with_report(
                           "customer_part_no", "line", "product_description"):
                 if item[field]:
                     cur[field] = item[field]
+            # blank-cell markers: months this sheet supplies replace the earlier sheet's markers
+            nb = item.get("blank_cells", {})
+            cb = cur.setdefault("blank_cells", {"schedule": [], "commit": [], "dispatch": []})
+            for kind, field in (("schedule", "monthly_schedules"), ("commit", "monthly_commitments"),
+                                ("dispatch", "monthly_dispatches")):
+                cb[kind] = sorted((set(cb.get(kind, [])) - set(item[field])) | set(nb.get(kind, [])))
 
     result = [merged[k] for k in order]
     for i, item in enumerate(result, 1):

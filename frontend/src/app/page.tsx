@@ -2,6 +2,7 @@
 
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
+import RevisionsTab from "./RevisionsTab";
 import {
   AnalyticsResponse,
   AuditLogItem,
@@ -26,6 +27,7 @@ import {
   SnapshotItem,
   uploadScheduleWorkbook,
   UploadReport,
+  UploadMerge,
   updateScheduleRow,
   updateUser,
 } from "@/lib/api";
@@ -40,7 +42,7 @@ const SHORT_MONTHS = [
   "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
 ];
 
-type TabKey = "dashboard" | "analysis" | "records" | "upload" | "users" | "logs";
+type TabKey = "dashboard" | "analysis" | "revisions" | "records" | "upload" | "users" | "logs";
 
 type AnalysisScope =
   | { type: "all" }
@@ -158,10 +160,11 @@ const SHORTCUT_GROUPS: { title: string; items: { keys: string[]; desc: string }[
     items: [
       { keys: ["1"], desc: "Dashboard" },
       { keys: ["2"], desc: "Analysis" },
-      { keys: ["3"], desc: "Records" },
-      { keys: ["4"], desc: "Upload" },
-      { keys: ["5"], desc: "Users (admin)" },
-      { keys: ["6"], desc: "Logs (admin)" },
+      { keys: ["3"], desc: "Revisions" },
+      { keys: ["4"], desc: "Records" },
+      { keys: ["5"], desc: "Upload" },
+      { keys: ["6"], desc: "Users (admin)" },
+      { keys: ["7"], desc: "Logs (admin)" },
       { keys: ["["], desc: "Previous month" },
       { keys: ["]"], desc: "Next month" },
       { keys: ["T"], desc: "Jump to latest month" },
@@ -319,6 +322,14 @@ function Clock() {
   return <div className="rounded bg-black/25 px-3 py-1 font-mono text-xs text-slate-200">{text}</div>;
 }
 
+function mergeSummary(m: UploadMerge | undefined): string {
+  if (!m) return "";
+  if (!m.applied) return m.reason ? ` ${m.reason}` : "";
+  const parts = [`${m.added ?? 0} new parts`, `${m.matched ?? 0} updated`];
+  if (m.carried) parts.push(`${m.carried} not in this file (kept)`);
+  return ` Merged into current data: ${parts.join(", ")}.`;
+}
+
 export default function Home() {
   const [activeTab, setActiveTab] = useState<TabKey>("dashboard");
   const router = useRouter();
@@ -337,7 +348,7 @@ export default function Home() {
 
   useEffect(() => {
     if (!statusMessage) return;
-    const timer = setTimeout(() => setStatusMessage(""), 4000);
+    const timer = setTimeout(() => setStatusMessage(""), 9000);
     return () => clearTimeout(timer);
   }, [statusMessage]);
 
@@ -381,6 +392,7 @@ export default function Home() {
   const [snapshotDate, setSnapshotDate] = useState<string>(() => new Date().toISOString().slice(0, 10));
   const [uploading, setUploading] = useState<boolean>(false);
   const [uploadReport, setUploadReport] = useState<UploadReport | null>(null);
+  const [mergeMode, setMergeMode] = useState<"auto" | "merge" | "fresh">("auto");
 
   // Auth / Users / Logs state
   const [currentUser, setCurrentUser] = useState<PortalUserInfo | null>(null);
@@ -552,6 +564,7 @@ export default function Home() {
     const labelMap: Record<TabKey, string> = {
       dashboard: "Dashboard",
       analysis: "Analysis",
+      revisions: "Revisions",
       records: "Records",
       upload: "Upload",
       users: "Users",
@@ -661,13 +674,13 @@ export default function Home() {
     setStatusMessage("");
     setUploadReport(null);
     try {
-      const uploaded = await uploadScheduleWorkbook(targetFile, snapshotDate);
+      const uploaded = await uploadScheduleWorkbook(targetFile, snapshotDate, mergeMode);
       const rep = uploaded.report;
       const range =
         rep.months.length > 0
           ? ` (${formatShortMonth(rep.months[0])} to ${formatShortMonth(rep.months[rep.months.length - 1])})`
           : "";
-      setStatusMessage(`Uploaded "${uploaded.filename}": ${uploaded.rowCount} rows, ${rep.months.length} months${range}`);
+      setStatusMessage(`Uploaded "${uploaded.filename}": ${uploaded.rowCount} rows in total, ${rep.months.length} months in this file${range}.${mergeSummary(rep.merge)}`);
       setSelectedFile(null);
       await refreshData({ preferredSource: uploaded.snapshotId, resetCustomer: true });
       if (currentUser?.role === "admin") await loadAuditDashboard(currentUser);
@@ -2166,6 +2179,7 @@ const analysisAvailableMonths = useMemo(() => {
     // Upload
     setSelectedFile(null);
     setSnapshotDate(new Date().toISOString().slice(0, 10));
+    setMergeMode("auto");
     if (fileInputRef.current) fileInputRef.current.value = "";
     // Users form
     setNewName("");
@@ -2260,8 +2274,8 @@ const analysisAvailableMonths = useMemo(() => {
           }
           return;
         }
-        const tabOrder: TabKey[] = ["dashboard", "analysis", "records", "upload", "users", "logs"];
-        if (n <= 6) {
+        const tabOrder: TabKey[] = ["dashboard", "analysis", "revisions", "records", "upload", "users", "logs"];
+        if (n <= 7) {
           const target = tabOrder[n - 1];
           if ((target === "users" || target === "logs") && !isAdmin) return;
           e.preventDefault();
@@ -2343,6 +2357,7 @@ const analysisAvailableMonths = useMemo(() => {
   const navItems: { key: TabKey; icon: string; label: string }[] = [
     { key: "dashboard", icon: "📊", label: "Dashboard" },
     { key: "analysis", icon: "📈", label: "Analysis" },
+    { key: "revisions", icon: "🔄", label: "Revisions" },
     { key: "records", icon: "📋", label: "Records" },
     { key: "upload", icon: "📤", label: "Upload" },
   ];
@@ -3850,7 +3865,15 @@ const analysisAvailableMonths = useMemo(() => {
               </div>
             </>
           )}
-
+          {/* REVISIONS TAB */}
+          {activeTab === "revisions" && (
+            <RevisionsTab
+              snapshotId={selectedSource}
+              month={selectedMonth}
+              onMonthChange={(m) => refreshData({ preferredMonth: m })}
+              onOpenUpload={() => switchTab("upload")}
+            />
+          )}
           {/* TAB 3: MASTER PRODUCTION SCHEDULE RECORDS */}
           {activeTab === "records" && (
             <div className="ifb-panel">
@@ -4056,7 +4079,21 @@ const analysisAvailableMonths = useMemo(() => {
                     </div>
                   )}
                 </div>
-
+                <div className="flex flex-wrap items-center gap-3 text-xs">
+                  <label className="font-bold">Merge with current data:</label>
+                  <select
+                    value={mergeMode}
+                    onChange={(e) => setMergeMode(e.target.value as "auto" | "merge" | "fresh")}
+                    className="rounded-md border border-slate-300 bg-white px-3 py-1.5 font-semibold transition focus:border-blue-500 focus:ring-2 focus:ring-blue-500/15 focus:outline-none"
+                  >
+                    <option value="auto">Automatic (recommended)</option>
+                    <option value="merge">Always merge</option>
+                    <option value="fresh">Start fresh (separate dataset)</option>
+                  </select>
+                  <span className="text-slate-500">
+                    Automatic merges when at least half of the parts already exist. Otherwise it is saved separately.
+                  </span>
+                </div>
                 <div className="flex flex-wrap items-center gap-3 text-xs">
                   <label className="font-bold">Schedule snapshot date:</label>
                   <input

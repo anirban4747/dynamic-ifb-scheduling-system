@@ -12,6 +12,7 @@ from app.models import PortalUser, ScheduleRow, ScheduleSnapshot
 from app.routers.auth_audit import get_current_user, record_audit
 from starlette.concurrency import run_in_threadpool
 from app.services.excel_parser import ScheduleFileError, parse_schedule_workbook_with_report
+from app.services.merge import MIN_OVERLAP, merge_rows, overlap_ratio
 
 router = APIRouter(prefix="/api/schedules", tags=["schedules"], dependencies=[Depends(get_current_user)])
 
@@ -21,10 +22,31 @@ MAX_UPLOAD_MB = 15
 MAX_UPLOAD_BYTES = MAX_UPLOAD_MB * 1024 * 1024
 
 
+
+def _snapshot_items(db: Session, snapshot_id: str) -> list[dict]:
+    """The rows of a stored snapshot, in the same shape the parser produces."""
+    rows = db.query(ScheduleRow).filter(ScheduleRow.snapshot_id == snapshot_id).order_by(ScheduleRow.id.asc()).all()
+    return [
+        {
+            "serial_no": r.serial_no or "",
+            "customer": r.customer or "",
+            "customer_group": r.customer_group or r.customer or "",
+            "customer_code": r.customer_code or "",
+            "part_no": r.part_no or "",
+            "customer_part_no": r.customer_part_no or "",
+            "line": r.line or "",
+            "product_description": r.product_description or "",
+            "monthly_schedules": dict(r.monthly_schedules or {}),
+            "monthly_commitments": dict(r.monthly_commitments or {}),
+            "monthly_dispatches": dict(r.monthly_dispatches or {}),
+        }
+        for r in rows
+    ]
+
 @router.post("/upload")
 async def upload_schedule_file(
     file: UploadFile = File(...),
-    snapshot_date: str | None = Form(default=None),
+    merge_mode: str = Form(default="auto"),
     current_user: PortalUser = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
@@ -41,6 +63,10 @@ async def upload_schedule_file(
         )
     if not content:
         raise HTTPException(status_code=400, detail="The file is empty.")
+
+    mode = (merge_mode or "auto").strip().lower()
+    if mode not in {"auto", "merge", "fresh"}:
+        raise HTTPException(status_code=400, detail="Merge mode must be auto, merge or fresh.")
 
     snap_date = (snapshot_date or "").strip() or datetime.now(timezone.utc).strftime("%Y-%m-%d")
     try:
@@ -68,13 +94,35 @@ async def upload_schedule_file(
             status_code=400,
             detail="No valid schedule rows found." + (f" ({reasons})" if reasons else ""),
         )
+    # Merge into the current data (the most recent upload) when the new file is a revision of it
+    to_save = parsed
+    merge_info: dict = {"mode": mode, "applied": False, "reason": ""}
+    latest = db.query(ScheduleSnapshot).order_by(ScheduleSnapshot.uploaded_at.desc()).first()
+    if mode == "fresh":
+        merge_info["reason"] = "Saved as a separate dataset (Start fresh was selected)."
+    elif latest is None:
+        merge_info["reason"] = "First upload, nothing to merge with."
+    else:
+        base_items = _snapshot_items(db, latest.id)
+        ratio = overlap_ratio(base_items, parsed)
+        merge_info["overlap"] = round(ratio * 100)
+        if mode == "merge" or ratio >= MIN_OVERLAP:
+            to_save, stats = merge_rows(base_items, parsed)
+            merge_info.update(applied=True, baseFilename=latest.filename, **stats)
+        else:
+            merge_info["reason"] = (
+                f"Saved as a separate dataset: only {round(ratio * 100)}% of its parts match the current data. "
+                "Choose 'Always merge' to combine them anyway."
+            )
+            report["warnings"].append(merge_info["reason"])
+    report["merge"] = merge_info
 
     duplicate = (
         db.query(ScheduleSnapshot)
         .filter(
             ScheduleSnapshot.filename == filename,
             ScheduleSnapshot.snapshot_date == snap_date,
-            ScheduleSnapshot.row_count == len(parsed),
+            ScheduleSnapshot.row_count == len(to_save),
         )
         .first()
     )
@@ -95,7 +143,8 @@ async def upload_schedule_file(
                 filename=filename,
                 source_name=filename,
                 snapshot_date=snap_date,
-                row_count=len(parsed),
+                row_count=len(to_save),
+                parent_id=latest.id if merge_info["applied"] and latest else None,
             )
         )
         db.add_all(
@@ -114,7 +163,7 @@ async def upload_schedule_file(
                     monthly_commitments=item["monthly_commitments"],
                     monthly_dispatches=item["monthly_dispatches"],
                 )
-                for item in parsed
+                for item in to_save
             ]
         )
         db.commit()
@@ -126,14 +175,16 @@ async def upload_schedule_file(
 
     record_audit(
         db, current_user.username, current_user.role, "SCHEDULE_UPLOAD",
-        f"Uploaded {filename} ({len(parsed)} rows, {len(report['months'])} months)", "change",
+        f"Uploaded {filename} ({len(to_save)} rows, "
+        f"{'merged into ' + merge_info['baseFilename'] if merge_info['applied'] else 'saved as a separate dataset'})",
+        "change",
     )
     return {
         "status": "ok",
         "snapshotId": snapshot_id,
         "filename": filename,
         "snapshotDate": snap_date,
-        "rowCount": len(parsed),
+        "rowCount": len(to_save),
         "report": report,
     }
 
@@ -206,6 +257,8 @@ def delete_snapshot(snapshot_id: str, db: Session = Depends(get_db), current_use
     if not snap:
         raise HTTPException(status_code=404, detail="Snapshot not found.")
     fname = snap.filename
+    # keep the revision chain intact: uploads merged into this one now point at its parent
+    db.query(ScheduleSnapshot).filter(ScheduleSnapshot.parent_id == snap.id).update({"parent_id": snap.parent_id})
     db.delete(snap)
     db.commit()
     for f in Path(settings.uploads_dir).glob(f"{snapshot_id}_*"):
