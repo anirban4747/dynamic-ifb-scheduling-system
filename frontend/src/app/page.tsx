@@ -682,7 +682,7 @@ export default function Home() {
           : "";
       setStatusMessage(`Uploaded "${uploaded.filename}": ${uploaded.rowCount} rows in total, ${rep.months.length} months in this file${range}.${mergeSummary(rep.merge)}`);
       setSelectedFile(null);
-      await refreshData({ preferredSource: uploaded.snapshotId, resetCustomer: true });
+      await refreshData({ preferredSource: uploaded.snapshotId, preferredMonth: "", resetCustomer: true });
       if (currentUser?.role === "admin") await loadAuditDashboard(currentUser);
       if (rep.warnings.length > 0) {
         setUploadReport(rep); // stay on this tab so the warnings can be read
@@ -825,6 +825,20 @@ const analysisAvailableMonths = useMemo(() => {
     }
     return [...set].sort();
   }, [scheduleRows, analytics]);
+
+  // months that actually have dispatch data (planned future months have none yet)
+  const dispatchMonths = useMemo(() => {
+    const set = new Set<string>();
+    for (const r of scheduleRows) {
+      for (const [m, v] of Object.entries(r.monthlyDispatches || {})) {
+        if (Number(v || 0) > 0) set.add(m);
+      }
+    }
+    return [...set].sort();
+  }, [scheduleRows]);
+  const latestDispatchMonth = dispatchMonths.length
+    ? dispatchMonths[dispatchMonths.length - 1]
+    : (analysisAvailableMonths[analysisAvailableMonths.length - 1] ?? "");
 
   const compareMonthKey = useMemo(() => {
     if (compareMode === "NONE" || !selectedMonth) return "";
@@ -2310,7 +2324,7 @@ const analysisAvailableMonths = useMemo(() => {
           break;
         }
         case "t": {
-          const latest = analysisAvailableMonths[analysisAvailableMonths.length - 1];
+          const latest = latestDispatchMonth;
           if (latest && latest !== selectedMonth) refreshData({ preferredMonth: latest });
           break;
         }
@@ -2696,7 +2710,9 @@ const analysisAvailableMonths = useMemo(() => {
                         const y = e.target.value;
                         setSelectedYear(y);
                         const match = (analytics?.availableMonths || []).filter((m) => fyStartOf(m) === y);
-                        if (match.length) refreshData({ preferredMonth: match[match.length - 1] });
+                        const withData = match.filter((m) => dispatchMonths.includes(m));
+                        const pool = withData.length ? withData : match;
+                        if (pool.length) refreshData({ preferredMonth: pool[pool.length - 1] });
                       }}
                       className="rounded-md border border-slate-300 bg-slate-50 px-2.5 py-1.5 text-xs font-semibold text-slate-900 transition focus:border-blue-500 focus:ring-2 focus:ring-blue-500/15 focus:outline-none"
                     >

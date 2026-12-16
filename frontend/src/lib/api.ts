@@ -465,6 +465,7 @@ export type RevisionsResponse = {
   months: RevisionMonth[];
   selectedMonth: string;
   summary: RevisionSummary | null;
+  metricTotals?: Partial<Record<RevisionMetric, (number | null)[]>>;
   companies: RevisionCompany[];
   parts: RevisionPart[];
 };

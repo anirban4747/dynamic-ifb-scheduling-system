@@ -206,6 +206,12 @@ def get_revisions(
     totals = [_sum([arr[i] for arr in series.values()]) for i in range(n)]
     first_idx = next(i for i, t in enumerate(totals) if t is not None)
 
+    # totals of all three measures per upload, so the chart can show them together
+    metric_totals = {}
+    for mt in METRICS:
+        ser = series if mt == metric else _series(data, mt, selected)
+        metric_totals[mt] = [_sum([arr[i] for arr in ser.values()]) for i in range(n)]
+
     parts = []
     for key, values in series.items():
         if not any(values):
@@ -245,4 +251,5 @@ def get_revisions(
     }
     for u, t in zip(uploads, totals):
         u["total"] = t
-    return {**base, "selectedMonth": selected, "summary": summary, "companies": companies, "parts": parts}
+    return {**base, "selectedMonth": selected, "summary": summary, "metricTotals": metric_totals,
+            "companies": companies, "parts": parts}

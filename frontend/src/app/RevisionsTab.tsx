@@ -7,6 +7,7 @@ import {
   RevisionMetric,
   RevisionPart,
   RevisionsResponse,
+  RevisionUpload,
 } from "@/lib/api";
 
 const SHORT_MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
@@ -19,6 +20,8 @@ const METRICS: { key: RevisionMetric; label: string; bar: string }[] = [
 ];
 
 type PartFilter = "all" | "up" | "down" | "new" | "same";
+type SortKey = "change" | "revisions" | "name";
+type Status = "up" | "down" | "same" | "new";
 
 function fmt(n: number | null | undefined): string {
   return n === null || n === undefined ? "–" : nf.format(n);
@@ -39,6 +42,19 @@ function uploadDate(d: string): string {
   return Number.isNaN(t.getTime()) ? d : t.toLocaleDateString("en-IN", { day: "2-digit", month: "short" });
 }
 
+function uploadTime(iso: string): string {
+  const t = new Date(iso);
+  return Number.isNaN(t.getTime()) ? "" : t.toLocaleTimeString("en-IN", { hour: "2-digit", minute: "2-digit", hour12: false });
+}
+
+function shortName(filename: string): string {
+  return filename.replace(/\.(xlsx|xls|csv)$/i, "");
+}
+
+function uploadOption(u: RevisionUpload, i: number): string {
+  return `Upload ${i + 1} · ${shortName(u.filename)} (${uploadDate(u.snapshotDate)})`;
+}
+
 function tone(n: number | null): string {
   if (n === null || n === 0) return "text-slate-500";
   return n > 0 ? "text-emerald-700" : "text-red-700";
@@ -54,6 +70,17 @@ function Delta({ value, base }: { value: number | null; base?: number | null }) 
       {pct}
     </span>
   );
+}
+
+// Change from upload `b` to upload `a` for one series of per-upload values
+function compare(values: (number | null)[], a: number, b: number): { A: number; B: number; delta: number; status: Status } {
+  const va = values[a] ?? null;
+  const vb = values[b] ?? null;
+  const A = va ?? 0;
+  const B = vb ?? 0;
+  const delta = A - B;
+  const status: Status = vb === null && va !== null ? "new" : delta > 0 ? "up" : delta < 0 ? "down" : "same";
+  return { A, B, delta, status };
 }
 
 function History({ values, labels }: { values: (number | null)[]; labels: string[] }) {
@@ -73,45 +100,99 @@ function History({ values, labels }: { values: (number | null)[]; labels: string
   );
 }
 
-function RevisionsBody({ data }: { data: RevisionsResponse }) {
+function RevisionsBody({
+  data,
+  aIdx,
+  bIdx,
+  onPickNew,
+  onPickOld,
+  onSwap,
+  onPickMonth,
+}: {
+  data: RevisionsResponse;
+  aIdx: number;
+  bIdx: number;
+  onPickNew: (id: string) => void;
+  onPickOld: (id: string) => void;
+  onSwap: () => void;
+  onPickMonth: (month: string) => void;
+}) {
   const [filter, setFilter] = useState<PartFilter>("all");
   const [search, setSearch] = useState<string>("");
   const [companyFilter, setCompanyFilter] = useState<string | null>(null);
+  const [sortKey, setSortKey] = useState<SortKey>("change");
 
   const summary = data.summary!;
-  const n = data.uploads.length;
+  const uploads = data.uploads;
+  const ua = uploads[aIdx];
+  const ub = uploads[bIdx];
   const metric = METRICS.find((m) => m.key === data.metric) ?? METRICS[0];
-  const labels = data.uploads.map((u, i) => `Upload ${i + 1} (${uploadDate(u.snapshotDate)})`);
+  const labels = uploads.map((u, i) => `Upload ${i + 1} · ${shortName(u.filename)} (${uploadDate(u.snapshotDate)})`);
+  const totalsBy = data.metricTotals ?? { [data.metric]: summary.totals };
 
-  const inCompany = data.parts.filter((p) => !companyFilter || p.company === companyFilter);
+  // everything below is measured from upload b to upload a
+  const total = compare(summary.totals, aIdx, bIdx);
+  const partRows = data.parts.map((p) => ({ p, ...compare(p.values, aIdx, bIdx) }));
+  const companyRows = data.companies
+    .map((c) => {
+      const inCo = partRows.filter((r) => r.p.company === c.company);
+      return {
+        c, ...compare(c.values, aIdx, bIdx),
+        up: inCo.filter((r) => r.status === "up").length,
+        down: inCo.filter((r) => r.status === "down").length,
+        added: inCo.filter((r) => r.status === "new").length,
+      };
+    })
+    .sort((x, y) => Math.abs(y.delta) - Math.abs(x.delta) || x.c.company.localeCompare(y.c.company));
+  const maxCoDelta = Math.max(1, ...companyRows.map((r) => Math.abs(r.delta)));
   const counts = {
+    up: partRows.filter((r) => r.status === "up").length,
+    down: partRows.filter((r) => r.status === "down").length,
+    added: partRows.filter((r) => r.status === "new").length,
+    same: partRows.filter((r) => r.status === "same").length,
+  };
+
+  const inCompany = partRows.filter((r) => !companyFilter || r.p.company === companyFilter);
+  const pillCounts = {
     all: inCompany.length,
-    up: inCompany.filter((p) => p.status === "up").length,
-    down: inCompany.filter((p) => p.status === "down").length,
-    new: inCompany.filter((p) => p.status === "new").length,
-    same: inCompany.filter((p) => p.status === "same").length,
+    up: inCompany.filter((r) => r.status === "up").length,
+    down: inCompany.filter((r) => r.status === "down").length,
+    new: inCompany.filter((r) => r.status === "new").length,
+    same: inCompany.filter((r) => r.status === "same").length,
   };
   const q = search.trim().toLowerCase();
-  const filteredParts = inCompany.filter((p) => {
-    if (filter !== "all" && p.status !== filter) return false;
-    if (!q) return true;
-    return `${p.customer} ${p.partNo} ${p.line}`.toLowerCase().includes(q);
-  });
+  const filteredParts = inCompany
+    .filter((r) => {
+      if (filter !== "all" && r.status !== filter) return false;
+      if (!q) return true;
+      return `${r.p.customer} ${r.p.partNo} ${r.p.line}`.toLowerCase().includes(q);
+    })
+    .sort((x, y) => {
+      if (sortKey === "name") return x.p.customer.localeCompare(y.p.customer) || x.p.partNo.localeCompare(y.p.partNo);
+      if (sortKey === "revisions") return y.p.changes - x.p.changes || Math.abs(y.delta) - Math.abs(x.delta);
+      return Math.abs(y.delta) - Math.abs(x.delta) || y.p.changes - x.p.changes;
+    });
 
-  const maxTotal = Math.max(1, ...summary.totals.map((t) => t ?? 0));
+  const mostRevised = [...data.months]
+    .filter((m) => m.changedParts > 0)
+    .sort((x, y) => y.changedParts - x.changedParts || (x.month < y.month ? 1 : -1))
+    .slice(0, 6);
+  const maxRevised = Math.max(1, ...mostRevised.map((m) => m.changedParts));
+  const maxChart = Math.max(1, ...METRICS.flatMap((m) => (totalsBy[m.key] ?? []).map((t) => t ?? 0)));
+  const focusTotals = totalsBy[data.metric] ?? summary.totals;
 
-  function exportCsv(rows: RevisionPart[]) {
+  function exportCsv(rows: typeof filteredParts) {
     const quote = (v: string | number) => `"${String(v).replace(/"/g, '""')}"`;
     const header = [
       "Customer", "Company", "Part No", "Line",
-      ...data.uploads.map((_, i) => `Upload ${i + 1}`),
-      "Previous", "Latest", "Change vs previous", "Change vs first", "Times revised", "Status",
+      ...uploads.map((u, i) => `Upload ${i + 1} (${u.filename})`),
+      `Change from Upload ${bIdx + 1} to Upload ${aIdx + 1}`, "Times revised", "Status",
     ];
-    const lines = rows.map((p) =>
+    const lines = rows.map((r) =>
       [
-        quote(p.customer), quote(p.company), quote(p.partNo), quote(p.line),
-        ...p.values.map((v) => (v === null ? "" : v)),
-        p.previous ?? "", p.latest, p.deltaPrev ?? "", p.deltaFirst ?? "", p.changes, p.status,
+        quote(r.p.customer), quote(r.p.company), quote(r.p.partNo), quote(r.p.line),
+        ...r.p.values.map((v) => (v === null ? "" : v)),
+        r.delta, r.p.changes, r.status,
       ].join(",")
     );
     const csv = [header.map(quote).join(","), ...lines].join("\n");
@@ -124,80 +205,96 @@ function RevisionsBody({ data }: { data: RevisionsResponse }) {
     URL.revokeObjectURL(url);
   }
 
-  const lastUpload = data.uploads[n - 1];
-
   return (
     <div className="space-y-5">
-      {summary.isNewMonth && (
-        <div className="rounded-lg border border-sky-200 bg-sky-50 px-4 py-2.5 text-xs font-semibold text-sky-900">
-          {monthLabel(data.selectedMonth)} first appeared in the latest upload, so there is no earlier request to compare with.
+      {mostRevised.length > 0 && (
+        <div className="ifb-panel">
+          <h3 className="text-base font-bold">Most revised months</h3>
+          <p className="mb-3 text-xs text-slate-500">
+            Months where the most parts ended up different from the first time they were requested. Click one to look at it.
+          </p>
+          <div className="grid grid-cols-1 gap-x-8 gap-y-2 md:grid-cols-2">
+            {mostRevised.map((m) => (
+              <button
+                key={m.month}
+                type="button"
+                onClick={() => onPickMonth(m.month)}
+                className={`flex cursor-pointer items-center gap-3 rounded-md px-2 py-1.5 text-left text-xs hover:bg-slate-50 ${
+                  m.month === data.selectedMonth ? "bg-sky-50 ring-1 ring-sky-300" : ""
+                }`}
+              >
+                <span className="w-14 font-bold text-slate-800">{monthLabel(m.month)}</span>
+                <span className="h-2.5 flex-1 rounded-full bg-slate-100">
+                  <span className="block h-full rounded-full bg-amber-500" style={{ width: `${(m.changedParts / maxRevised) * 100}%` }} />
+                </span>
+                <span className="w-24 text-right font-semibold text-slate-700">{m.changedParts} parts</span>
+                <span className="w-20 text-right"><Delta value={m.netChange} /></span>
+              </button>
+            ))}
+          </div>
         </div>
       )}
 
-      <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
-        <div className="ifb-panel">
-          <div className="text-[11px] font-bold text-slate-500 uppercase">LATEST · {monthLabel(data.selectedMonth)}</div>
-          <div className="mt-1 text-2xl font-extrabold tabular-nums">{fmt(summary.latest)}</div>
-          <div className="truncate text-xs text-slate-500" title={lastUpload.filename}>
-            After upload {n}: {lastUpload.filename}
-          </div>
-        </div>
-        <div className="ifb-panel border-l-4 border-l-sky-600">
-          <div className="text-[11px] font-bold text-slate-500 uppercase">VS PREVIOUS UPLOAD</div>
-          <div className="mt-1 text-2xl font-extrabold tabular-nums">
-            <Delta value={summary.deltaPrev} base={summary.previous} />
-          </div>
-          <div className="text-xs text-slate-500">
-            {summary.previous === null ? "Only one upload so far" : `${fmt(summary.previous)} → ${fmt(summary.latest)}`}
-          </div>
-        </div>
-        <div className="ifb-panel border-l-4 border-l-violet-600">
-          <div className="text-[11px] font-bold text-slate-500 uppercase">VS FIRST REQUEST</div>
-          <div className="mt-1 text-2xl font-extrabold tabular-nums">
-            <Delta value={summary.deltaFirst} base={summary.first} />
-          </div>
-          <div className="text-xs text-slate-500">
-            First seen in upload {summary.firstUpload + 1}: {fmt(summary.first)}
-          </div>
-        </div>
-        <div className="ifb-panel">
-          <div className="text-[11px] font-bold text-slate-500 uppercase">PARTS CHANGED VS PREVIOUS</div>
-          <div className="mt-1 flex flex-wrap items-baseline gap-x-3 text-lg font-extrabold tabular-nums">
-            <span className="text-emerald-700">▲ {summary.partsUp}</span>
-            <span className="text-red-700">▼ {summary.partsDown}</span>
-            <span className="text-sky-700">+{summary.partsNew} new</span>
-          </div>
-          <div className="text-xs text-slate-500">
-            {summary.partsSame} unchanged · {summary.inactiveParts} never scheduled for this month
-          </div>
-        </div>
-      </div>
-
       <div className="ifb-panel">
-        <h3 className="text-base font-bold">{metric.label} by upload · {monthLabel(data.selectedMonth)}</h3>
-        <p className="mb-3 text-xs text-slate-500">
-          How the total for this month moved each time a new file was uploaded. The chip is the change since the upload before it.
-        </p>
+        <div className="mb-3 flex flex-wrap items-start justify-between gap-3">
+          <div>
+            <h3 className="text-base font-bold">Every upload side by side · {monthLabel(data.selectedMonth)}</h3>
+            <p className="text-xs text-slate-500">
+              All three measures for each uploaded file. The bold one is the measure you are tracking; the chip is its change since the upload before. Click an upload to compare the tables below with it.
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-3 text-[11px] text-slate-600">
+            {METRICS.map((m) => (
+              <span key={m.key} className={`inline-flex items-center gap-1.5 ${m.key === data.metric ? "font-bold text-slate-900" : ""}`}>
+                <i className={`inline-block h-2.5 w-2.5 rounded-sm ${m.bar}`} />
+                {m.label}
+              </span>
+            ))}
+          </div>
+        </div>
         <div className="overflow-x-auto pb-2">
-          <div className="grid gap-3" style={{ gridTemplateColumns: `repeat(${n}, minmax(96px, 1fr))` }}>
-            {data.uploads.map((u, i) => {
-              const t = summary.totals[i];
-              const prev = i > 0 ? summary.totals[i - 1] : null;
-              const height = t ? Math.max(4, (t / maxTotal) * 100) : 0;
+          <div className="grid gap-2" style={{ gridTemplateColumns: `repeat(${uploads.length}, minmax(124px, 1fr))` }}>
+            {uploads.map((u, i) => {
+              const t = focusTotals[i] ?? null;
+              const prev = i > 0 ? focusTotals[i - 1] ?? null : null;
               let chip: React.ReactNode = <span className="text-slate-300">first upload</span>;
               if (i > 0) {
                 if (t === null) chip = <span className="text-slate-400">not in this upload</span>;
                 else if (prev === null) chip = <span className="font-bold text-sky-700">first request</span>;
                 else chip = <Delta value={t - prev} base={prev} />;
               }
+              const tip = [u.filename, ...METRICS.map((m) => `${m.label}: ${fmt((totalsBy[m.key] ?? [])[i])}`)].join("\n");
               return (
-                <div key={u.snapshotId} className="flex flex-col items-center text-center" title={u.filename}>
+                <div
+                  key={u.snapshotId}
+                  title={`${tip}\nClick to compare with this upload`}
+                  onClick={() => {
+                    if (i === aIdx || i === bIdx) return;
+                    if (i < aIdx) onPickOld(u.snapshotId);
+                    else onPickNew(u.snapshotId);
+                  }}
+                  className="flex cursor-pointer flex-col items-center rounded-lg px-1 py-2 text-center hover:bg-slate-50"
+                >
                   <div className="text-xs font-bold tabular-nums">{fmt(t)}</div>
-                  <div className="flex h-28 w-full items-end justify-center">
-                    {t !== null && <div className={`w-8 rounded-t ${metric.bar}`} style={{ height: `${height}%` }} />}
+                  <div className="flex h-28 w-full items-end justify-center gap-1">
+                    {METRICS.map((m) => {
+                      const v = (totalsBy[m.key] ?? [])[i];
+                      if (v === null || v === undefined) return <div key={m.key} className="w-4" />;
+                      return (
+                        <div
+                          key={m.key}
+                          className={`w-4 rounded-t ${m.bar} ${m.key === data.metric ? "" : "opacity-40"}`}
+                          style={{ height: `${v > 0 ? Math.max(3, (v / maxChart) * 100) : 0}%` }}
+                        />
+                      );
+                    })}
                   </div>
                   <div className="mt-1 text-xs font-semibold text-slate-700">Upload {i + 1}</div>
-                  <div className="text-[11px] text-slate-400">{uploadDate(u.snapshotDate)}</div>
+                  <div className="line-clamp-2 w-full text-[10px] leading-tight break-all text-slate-600">{shortName(u.filename)}</div>
+                  <div className="text-[10px] text-slate-400">
+                    {uploadDate(u.snapshotDate)}
+                    {uploadTime(u.uploadedAt) ? ` · ${uploadTime(u.uploadedAt)}` : ""}
+                  </div>
                   <div className="mt-1 text-[11px]">{chip}</div>
                 </div>
               );
@@ -206,39 +303,115 @@ function RevisionsBody({ data }: { data: RevisionsResponse }) {
         </div>
       </div>
 
+      {summary.totals[bIdx] === null && (
+        <div className="rounded-lg border border-sky-200 bg-sky-50 px-4 py-2.5 text-xs font-semibold text-sky-900">
+          {monthLabel(data.selectedMonth)} was not in Upload {bIdx + 1} ({ub.filename}), so everything in it counts as new.
+        </div>
+      )}
+
+      <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
+        <div className="ifb-panel border-l-4 border-l-sky-500">
+          <div className="text-[11px] font-bold text-slate-500 uppercase">NEWER · Upload {aIdx + 1}</div>
+          <div className="mt-1 text-2xl font-extrabold tabular-nums">{fmt(summary.totals[aIdx])}</div>
+          <div className="truncate text-xs text-slate-500" title={ua.filename}>{ua.filename}</div>
+        </div>
+        <div className="ifb-panel border-l-4 border-l-violet-500">
+          <div className="text-[11px] font-bold text-slate-500 uppercase">OLDER · Upload {bIdx + 1}</div>
+          <div className="mt-1 text-2xl font-extrabold tabular-nums">{fmt(summary.totals[bIdx])}</div>
+          <div className="truncate text-xs text-slate-500" title={ub.filename}>{ub.filename}</div>
+        </div>
+        <div className="ifb-panel">
+          <div className="text-[11px] font-bold text-slate-500 uppercase">CHANGE · {monthLabel(data.selectedMonth)}</div>
+          <div className="mt-1 text-2xl font-extrabold tabular-nums">
+            <Delta value={total.delta} base={summary.totals[bIdx] ?? 0} />
+          </div>
+          <div className="text-xs text-slate-500">{metric.label}, Upload {bIdx + 1} → Upload {aIdx + 1}</div>
+        </div>
+        <div className="ifb-panel">
+          <div className="text-[11px] font-bold text-slate-500 uppercase">PARTS CHANGED</div>
+          <div className="mt-1 flex flex-wrap items-baseline gap-x-3 text-lg font-extrabold tabular-nums">
+            <span className="text-emerald-700">▲ {counts.up}</span>
+            <span className="text-red-700">▼ {counts.down}</span>
+            <span className="text-sky-700">+{counts.added} new</span>
+          </div>
+          <div className="text-xs text-slate-500">
+            {counts.same} unchanged · {summary.inactiveParts} never scheduled for this month
+          </div>
+        </div>
+      </div>
+
+      <div className="ifb-panel flex flex-wrap items-center gap-3 py-3 text-xs">
+        <span className="font-bold text-slate-700">Compare</span>
+        <select
+          value={ua.snapshotId}
+          onChange={(e) => onPickNew(e.target.value)}
+          aria-label="Newer upload"
+          className="max-w-[300px] rounded-md border border-sky-300 bg-sky-50 px-2.5 py-1.5 font-semibold text-slate-900 focus:ring-2 focus:ring-sky-300/40 focus:outline-none"
+        >
+          {uploads.map((u, i) => (
+            <option key={u.snapshotId} value={u.snapshotId} disabled={i === bIdx}>{uploadOption(u, i)}</option>
+          ))}
+        </select>
+        <span className="text-slate-500">with</span>
+        <select
+          value={ub.snapshotId}
+          onChange={(e) => onPickOld(e.target.value)}
+          aria-label="Older upload"
+          className="max-w-[300px] rounded-md border border-violet-300 bg-violet-50 px-2.5 py-1.5 font-semibold text-slate-900 focus:ring-2 focus:ring-violet-300/40 focus:outline-none"
+        >
+          {uploads.map((u, i) => (
+            <option key={u.snapshotId} value={u.snapshotId} disabled={i === aIdx}>{uploadOption(u, i)}</option>
+          ))}
+        </select>
+        <button type="button" onClick={onSwap} className="cursor-pointer rounded-md border border-slate-300 bg-white px-2.5 py-1.5 font-semibold text-slate-700 hover:bg-slate-50">
+          ⇄ Swap
+        </button>
+        <span className="ml-auto text-slate-500">
+          Changes below are measured from <strong>Upload {bIdx + 1}</strong> to <strong>Upload {aIdx + 1}</strong>
+        </span>
+      </div>
+
       <div className="ifb-panel">
         <h3 className="text-base font-bold">By company</h3>
-        <p className="mb-3 text-xs text-slate-500">Click a company to list only its parts below. Sorted by the biggest change since the previous upload.</p>
+        <p className="mb-3 text-xs text-slate-500">
+          Change from Upload {bIdx + 1} to Upload {aIdx + 1}, biggest first. Click a company to list only its parts below.
+        </p>
         <div className="max-h-[320px] overflow-auto rounded-lg border border-slate-200">
           <table className="w-full text-left text-xs">
             <thead className="sticky top-0 z-10 border-b border-slate-200 bg-slate-50 text-[11px] text-slate-500 uppercase shadow-[inset_0_-1px_0_#e2e8f0]">
               <tr>
                 <th className="px-3 py-2.5">Company</th>
                 <th className="px-3 py-2.5 text-right">Parts</th>
-                <th className="px-3 py-2.5 text-right">Previous</th>
-                <th className="px-3 py-2.5 text-right">Latest</th>
-                <th className="px-3 py-2.5 text-right">Change vs previous</th>
-                <th className="px-3 py-2.5 text-right">Change vs first</th>
+                <th className="px-3 py-2.5 text-right" title={ub.filename}>Upload {bIdx + 1}</th>
+                <th className="px-3 py-2.5 text-right" title={ua.filename}>Upload {aIdx + 1}</th>
+                <th className="px-3 py-2.5 text-right">Change</th>
                 <th className="px-3 py-2.5 text-right">▲ / ▼ / new</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100">
-              {data.companies.map((c) => (
+              {companyRows.map((r) => (
                 <tr
-                  key={c.company}
+                  key={r.c.company}
                   onClick={() => {
-                    setCompanyFilter(companyFilter === c.company ? null : c.company);
+                    setCompanyFilter(companyFilter === r.c.company ? null : r.c.company);
                     setFilter("all");
                   }}
-                  className={`cursor-pointer transition-colors hover:bg-slate-50/80 ${companyFilter === c.company ? "bg-sky-50" : ""}`}
+                  className={`cursor-pointer transition-colors hover:bg-slate-50/80 ${companyFilter === r.c.company ? "bg-sky-50" : ""}`}
                 >
-                  <td className="px-3 py-2 font-bold text-slate-900">{c.company}</td>
-                  <td className="px-3 py-2 text-right text-slate-600">{c.parts}</td>
-                  <td className="px-3 py-2 text-right">{fmt(c.previous)}</td>
-                  <td className="px-3 py-2 text-right font-semibold">{fmt(c.latest)}</td>
-                  <td className="px-3 py-2 text-right"><Delta value={c.deltaPrev} base={c.previous} /></td>
-                  <td className="px-3 py-2 text-right"><Delta value={c.deltaFirst} base={c.first} /></td>
-                  <td className="px-3 py-2 text-right text-slate-600">{c.partsUp} / {c.partsDown} / {c.partsNew}</td>
+                  <td className="px-3 py-2 font-bold text-slate-900">{r.c.company}</td>
+                  <td className="px-3 py-2 text-right text-slate-600">{r.c.parts}</td>
+                  <td className="px-3 py-2 text-right">{fmt(r.B)}</td>
+                  <td className="px-3 py-2 text-right font-semibold">{fmt(r.A)}</td>
+                  <td className="px-3 py-2 text-right">
+                    <Delta value={r.delta} base={r.B} />
+                    <span className="mt-1 ml-auto block h-1 w-24 rounded-full bg-slate-100">
+                      <span
+                        className={`block h-full rounded-full ${r.delta > 0 ? "bg-emerald-500" : "bg-red-500"}`}
+                        style={{ width: `${(Math.abs(r.delta) / maxCoDelta) * 100}%` }}
+                      />
+                    </span>
+                  </td>
+                  <td className="px-3 py-2 text-right text-slate-600">{r.up} / {r.down} / {r.added}</td>
                 </tr>
               ))}
             </tbody>
@@ -258,7 +431,9 @@ function RevisionsBody({ data }: { data: RevisionsResponse }) {
                 </span>
               )}
             </h3>
-            <p className="text-xs text-slate-500">History shows the request at each upload (hover for the details). Showing {filteredParts.length} of {data.parts.length} parts.</p>
+            <p className="text-xs text-slate-500">
+              History shows the request at each upload (hover for the files). Showing {filteredParts.length} of {data.parts.length} parts.
+            </p>
           </div>
           <button type="button" onClick={() => exportCsv(filteredParts)} className="cursor-pointer rounded-md border border-slate-300 px-3 py-1.5 text-xs font-semibold hover:bg-slate-50">
             📥 Export to CSV
@@ -266,21 +441,36 @@ function RevisionsBody({ data }: { data: RevisionsResponse }) {
         </div>
 
         <div className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded border border-slate-200 bg-slate-50 p-2.5">
-          <input
-            type="text"
-            value={search}
-            onChange={(e) => setSearch(e.target.value)}
-            placeholder="🔍 Search customer, part no, line..."
-            className="w-72 rounded border border-slate-300 bg-white px-3 py-1.5 text-xs transition focus:border-blue-500 focus:ring-2 focus:ring-blue-500/15 focus:outline-none"
-          />
+          <div className="flex flex-wrap items-center gap-3">
+            <input
+              type="text"
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              placeholder="🔍 Search customer, part no, line..."
+              className="w-64 rounded border border-slate-300 bg-white px-3 py-1.5 text-xs transition focus:border-blue-500 focus:ring-2 focus:ring-blue-500/15 focus:outline-none"
+            />
+            <label className="flex items-center gap-1.5 text-xs font-semibold text-slate-600">
+              Sort by
+              <select
+                value={sortKey}
+                onChange={(e) => setSortKey(e.target.value as SortKey)}
+                aria-label="Sort parts"
+                className="rounded border border-slate-300 bg-white px-2 py-1.5 font-semibold text-slate-800"
+              >
+                <option value="change">Biggest change</option>
+                <option value="revisions">Most revisions</option>
+                <option value="name">Customer</option>
+              </select>
+            </label>
+          </div>
           <div className="flex flex-wrap gap-1.5">
             {(
               [
-                { key: "all", label: `All (${counts.all})` },
-                { key: "up", label: `Increased (${counts.up})` },
-                { key: "down", label: `Decreased (${counts.down})` },
-                { key: "new", label: `New (${counts.new})` },
-                { key: "same", label: `Unchanged (${counts.same})` },
+                { key: "all", label: `All (${pillCounts.all})` },
+                { key: "up", label: `Increased (${pillCounts.up})` },
+                { key: "down", label: `Decreased (${pillCounts.down})` },
+                { key: "new", label: `New (${pillCounts.new})` },
+                { key: "same", label: `Unchanged (${pillCounts.same})` },
               ] as { key: PartFilter; label: string }[]
             ).map((pill) => (
               <button
@@ -303,32 +493,38 @@ function RevisionsBody({ data }: { data: RevisionsResponse }) {
                 <th className="px-2 py-2.5">Part No.</th>
                 <th className="px-2 py-2.5">Line</th>
                 <th className="px-2 py-2.5">History</th>
-                <th className="px-2 py-2.5 text-right">Previous</th>
-                <th className="px-2 py-2.5 text-right">Latest</th>
-                <th className="px-2 py-2.5 text-right">Change vs previous</th>
-                <th className="px-2 py-2.5 text-right">Change vs first</th>
+                <th className="px-2 py-2.5 text-right" title={ub.filename}>Upload {bIdx + 1}</th>
+                <th className="px-2 py-2.5 text-right" title={ua.filename}>Upload {aIdx + 1}</th>
+                <th className="px-2 py-2.5 text-right">Change</th>
                 <th className="px-2 py-2.5 text-right">Revised</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100">
-              {filteredParts.map((p) => (
-                <tr key={`${p.customer}-${p.partNo}-${p.line}`} className="transition-colors hover:bg-slate-50/80">
-                  <td className="px-2 py-2 font-semibold">{p.customer}</td>
-                  <td className="px-2 py-2"><span className="rounded border border-slate-200 bg-slate-100 px-1.5 py-0.5 font-mono">{p.partNo}</span></td>
-                  <td className="px-2 py-2">{p.line || "–"}</td>
-                  <td className="px-2 py-2"><History values={p.values} labels={labels} /></td>
-                  <td className="px-2 py-2 text-right">{p.status === "new" ? "–" : fmt(p.previous)}</td>
-                  <td className="px-2 py-2 text-right font-semibold">{fmt(p.latest)}</td>
+              {filteredParts.map((r) => (
+                <tr key={`${r.p.customer}-${r.p.partNo}-${r.p.line}`} className="transition-colors hover:bg-slate-50/80">
+                  <td className="px-2 py-2 font-semibold">{r.p.customer}</td>
+                  <td className="px-2 py-2"><span className="rounded border border-slate-200 bg-slate-100 px-1.5 py-0.5 font-mono">{r.p.partNo}</span></td>
+                  <td className="px-2 py-2">{r.p.line || "–"}</td>
+                  <td className="px-2 py-2"><History values={r.p.values} labels={labels} /></td>
+                  <td className="px-2 py-2 text-right">{r.status === "new" ? "–" : fmt(r.B)}</td>
+                  <td className="px-2 py-2 text-right font-semibold">{fmt(r.A)}</td>
                   <td className="px-2 py-2 text-right">
-                    {p.status === "new" ? <span className="font-bold text-sky-700">new {signed(p.latest)}</span> : <Delta value={p.deltaPrev} base={p.previous} />}
+                    {r.status === "new" ? <span className="font-bold text-sky-700">new {signed(r.A)}</span> : <Delta value={r.delta} base={r.B} />}
                   </td>
-                  <td className="px-2 py-2 text-right"><Delta value={p.deltaFirst} base={p.first} /></td>
-                  <td className="px-2 py-2 text-right text-slate-600">{p.changes > 0 ? `${p.changes}×` : "–"}</td>
+                  <td className="px-2 py-2 text-right">
+                    {r.p.changes > 0 ? (
+                      <span className={`rounded-full px-2 py-0.5 font-bold ${r.p.changes >= 2 ? "bg-amber-100 text-amber-800" : "bg-slate-100 text-slate-600"}`}>
+                        {r.p.changes}×
+                      </span>
+                    ) : (
+                      <span className="text-slate-400">–</span>
+                    )}
+                  </td>
                 </tr>
               ))}
               {filteredParts.length === 0 && (
                 <tr>
-                  <td colSpan={9} className="py-6 text-center text-slate-400">No parts match these filters.</td>
+                  <td colSpan={8} className="py-6 text-center text-slate-400">No parts match these filters.</td>
                 </tr>
               )}
             </tbody>
@@ -352,6 +548,8 @@ export default function RevisionsTab({
 }) {
   const [metric, setMetric] = useState<RevisionMetric>("schedule");
   const [reloadToken, setReloadToken] = useState<number>(0);
+  const [newId, setNewId] = useState<string | null>(null); // null = the latest upload
+  const [oldId, setOldId] = useState<string | null>(null); // null = the upload before it
   const [result, setResult] = useState<{ key: string; data: RevisionsResponse } | null>(null);
   const [failure, setFailure] = useState<{ key: string; message: string } | null>(null);
 
@@ -375,7 +573,16 @@ export default function RevisionsTab({
   const shown = current ?? result?.data ?? null; // keep the previous result on screen while the next one loads
   const error = failure && failure.key === key ? failure.message : "";
   const loading = !current && !error;
-  const mostRevised = shown ? [...shown.months].filter((m) => m.changedParts > 0).sort((a, b) => b.changedParts - a.changedParts).slice(0, 4) : [];
+
+  // which two uploads are being compared
+  const n = shown?.uploads.length ?? 0;
+  const indexOf = (id: string | null, fallback: number) => {
+    const i = id && shown ? shown.uploads.findIndex((u) => u.snapshotId === id) : -1;
+    return i >= 0 ? i : fallback;
+  };
+  const aIdx = indexOf(newId, n - 1);
+  let bIdx = indexOf(oldId, n - 2);
+  if (bIdx === aIdx) bIdx = aIdx > 0 ? aIdx - 1 : Math.min(1, n - 1);
 
   return (
     <>
@@ -397,33 +604,21 @@ export default function RevisionsTab({
               ))}
             </select>
           </label>
-          <div className="inline-flex rounded-md border border-slate-300 bg-slate-100 p-0.5 font-semibold">
-            {METRICS.map((m) => (
-              <button
-                key={m.key}
-                type="button"
-                onClick={() => setMetric(m.key)}
-                className={`cursor-pointer rounded px-2.5 py-1 ${metric === m.key ? "bg-white text-blue-800 shadow-xs" : "text-slate-600"}`}
-              >
-                {m.label}
-              </button>
-            ))}
-          </div>
-          {mostRevised.length > 0 && (
-            <span className="flex flex-wrap items-center gap-1.5 font-medium text-slate-500">
-              Most revised:
-              {mostRevised.map((m) => (
+          <span className="flex items-center gap-2">
+            Track
+            <span className="inline-flex rounded-md border border-slate-300 bg-slate-100 p-0.5 font-semibold">
+              {METRICS.map((m) => (
                 <button
-                  key={m.month}
+                  key={m.key}
                   type="button"
-                  onClick={() => onMonthChange(m.month)}
-                  className="cursor-pointer rounded-full border border-slate-300 bg-white px-2.5 py-0.5 font-semibold text-slate-700 hover:bg-slate-50"
+                  onClick={() => setMetric(m.key)}
+                  className={`cursor-pointer rounded px-2.5 py-1 ${metric === m.key ? "bg-white text-blue-800 shadow-xs" : "text-slate-600"}`}
                 >
-                  {monthLabel(m.month)} · {m.changedParts}
+                  {m.label}
                 </button>
               ))}
             </span>
-          )}
+          </span>
         </div>
         <div className="flex items-center gap-3 text-xs text-slate-500">
           {shown && shown.uploads.length > 0 && <span>{shown.uploads.length} upload{shown.uploads.length === 1 ? "" : "s"} compared</span>}
@@ -452,13 +647,25 @@ export default function RevisionsTab({
         </div>
       )}
 
-      {shown && shown.uploads.length > 0 && !shown.summary && (
+      {shown && shown.uploads.length > 1 && !shown.summary && (
         <div className="ifb-panel text-center text-xs text-slate-500">No data found for {METRICS.find((m) => m.key === shown.metric)?.label.toLowerCase()} in this chain of uploads.</div>
       )}
 
-      {shown && shown.summary && (
+      {shown && shown.uploads.length > 1 && shown.summary && (
         <div className={loading ? "opacity-60 transition-opacity" : "transition-opacity"}>
-          <RevisionsBody key={`${shown.selectedMonth}|${shown.metric}`} data={shown} />
+          <RevisionsBody
+            key={`${shown.selectedMonth}|${shown.metric}`}
+            data={shown}
+            aIdx={aIdx}
+            bIdx={bIdx}
+            onPickNew={(id) => setNewId(id)}
+            onPickOld={(id) => setOldId(id)}
+            onSwap={() => {
+              setNewId(shown.uploads[bIdx].snapshotId);
+              setOldId(shown.uploads[aIdx].snapshotId);
+            }}
+            onPickMonth={onMonthChange}
+          />
         </div>
       )}
     </>

@@ -396,7 +396,10 @@ def get_schedule_analytics(
 
     available_months = sorted(month_set)
     current_ym = datetime.now(timezone.utc).strftime("%Y-%m")
-    default_month = available_months[-1] if available_months else current_ym
+    dispatch_months = sorted(
+        {m for r in all_rows for m, v in (r.monthly_dispatches or {}).items() if _to_int(v) > 0}
+    )
+    default_month = dispatch_months[-1] if dispatch_months else (available_months[-1] if available_months else current_ym)
     selected_month = month if month in available_months else default_month
 
     prev_month = _shift_ym(selected_month, -1)
