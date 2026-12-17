@@ -1,6 +1,6 @@
 ﻿"use client";
 
-import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Fragment, useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import RevisionsTab from "./RevisionsTab";
 import {
@@ -541,9 +541,6 @@ export default function Home() {
         }
         setCurrentUser(u);
         setAuthReady(true);
-        if (String(u.role || "").toLowerCase() === "admin") {
-          await Promise.all([loadAdminUsers(u), loadAuditDashboard(u)]);
-        }
         await refreshData({ preferredSource: "__ALL__", resetCustomer: true });
       } catch {
         if (alive) router.replace("/login");
@@ -849,7 +846,8 @@ const analysisAvailableMonths = useMemo(() => {
     }
     return shiftMonthKey(selectedMonth, -1);
   }, [compareMode, selectedMonth, analysisAvailableMonths]);
-
+  const deferredScopeText = useDeferredValue(analysisScopeText);
+  const deferredCmpSearch = useDeferredValue(cmpSearch);
   // Options for the Customer / Part / Line searchable dropdown
   const scopeMenuData = useMemo(() => {
     type PartInfo = {
@@ -892,7 +890,7 @@ const analysisAvailableMonths = useMemo(() => {
 
     const tokens =
       analysisScope.type === "all"
-        ? analysisScopeText.trim().toLowerCase().split(/\s+/).filter(Boolean)
+        ? deferredScopeText.trim().toLowerCase().split(/\s+/).filter(Boolean)
         : [];
     const match = (h: string) =>
       tokens.length === 0 || tokens.every((t) => h.toLowerCase().includes(t));
@@ -950,7 +948,7 @@ const analysisAvailableMonths = useMemo(() => {
         )
         .sort((a, b) => a.customer.localeCompare(b.customer) || a.partNo.localeCompare(b.partNo)),
     };
-  }, [scheduleRows, analysisScope, analysisScopeText]);
+  }, [scheduleRows, analysisScope, deferredScopeText]);
 
   const analysisScopeLabel = useMemo(() => {
     if (analysisScope.type === "line") return `All customers · ${analysisScope.line}`;
@@ -965,7 +963,7 @@ const analysisAvailableMonths = useMemo(() => {
   const analysisComputed = useMemo(() => {
     const tokens =
       analysisScope.type === "all"
-        ? analysisScopeText.trim().toLowerCase().split(/\s+/).filter(Boolean)
+        ? deferredScopeText.trim().toLowerCase().split(/\s+/).filter(Boolean)
         : [];
 
     const scopedRows = scheduleRows.filter((r) => {
@@ -1267,7 +1265,7 @@ const analysisAvailableMonths = useMemo(() => {
       parts: allParts,
       customerConcentration,
     };
-  }, [scheduleRows, analysisScope, analysisScopeText, analysisAvailableMonths, selectedMonth, compareMonthKey, targetPercent]);
+  }, [scheduleRows, analysisScope, deferredScopeText, analysisAvailableMonths, selectedMonth, compareMonthKey, targetPercent]);
 
   function pickScope(scope: AnalysisScope, text: string) {
     setAnalysisScope(scope);
@@ -1288,7 +1286,7 @@ const analysisAvailableMonths = useMemo(() => {
   }
 
   const filteredComparisonRows = useMemo(() => {
-    const q = cmpSearch.trim().toLowerCase();
+    const q = deferredCmpSearch.trim().toLowerCase();
     const statusOrder = { shortfall: 0, no_plan: 1, met: 2, above: 3 };
     const list = analysisComputed.parts.filter((r) => {
       if (cmpFilter === "increased" && r.status !== "above") return false;
@@ -1316,7 +1314,7 @@ const analysisAvailableMonths = useMemo(() => {
       }
       return (a[cmpSortKey] - b[cmpSortKey]) * dir;
     });
-  }, [analysisComputed.parts, cmpSearch, cmpFilter, cmpSortKey, cmpSortDir]);
+  }, [analysisComputed.parts, deferredCmpSearch, cmpFilter, cmpSortKey, cmpSortDir]);
 
   const productLineSummary = useMemo(() => {
     const map = new Map<string, { line: string; commitment: number; dispatched: number; shortfall: number }>();
@@ -2220,6 +2218,22 @@ const analysisAvailableMonths = useMemo(() => {
     setStatusMessage("All filters reset to default");
     postAuditEvent("FILTER_CHANGE", "Reset all filters to default", "dashboard").catch(() => {});
   }
+
+  const keyHandlerRef = useRef<(e: KeyboardEvent) => void>(() => {});
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => keyHandlerRef.current(e);
+    const onChange = (e: Event) => {
+      const t = e.target as HTMLElement | null;
+      if (t && t.tagName === "SELECT") (t as HTMLSelectElement).blur();
+    };
+    window.addEventListener("keydown", onKey);
+    document.addEventListener("change", onChange);
+    return () => {
+      window.removeEventListener("keydown", onKey);
+      document.removeEventListener("change", onChange);
+    };
+  }, []);
+
   // Keyboard shortcuts
   useEffect(() => {
     if (!authReady) return;
@@ -2356,16 +2370,7 @@ const analysisAvailableMonths = useMemo(() => {
       }
     };
 
-    const blurSelectAfterChange = (e: Event) => {
-      const t = e.target as HTMLElement | null;
-      if (t && t.tagName === "SELECT") (t as HTMLSelectElement).blur();
-    };
-    window.addEventListener("keydown", handler);
-    document.addEventListener("change", blurSelectAfterChange);
-    return () => {
-      window.removeEventListener("keydown", handler);
-      document.removeEventListener("change", blurSelectAfterChange);
-    };
+    keyHandlerRef.current = handler;
   });
 
   if (!authReady) return null;

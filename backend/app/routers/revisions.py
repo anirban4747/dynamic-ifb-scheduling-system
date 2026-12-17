@@ -5,6 +5,7 @@ Every upload is stored as a full snapshot, and a merged upload remembers the sna
 gives the revisions.
 """
 import re
+import time
 from datetime import timezone
 from typing import Any
 
@@ -20,6 +21,12 @@ router = APIRouter(prefix="/api/schedules", tags=["revisions"], dependencies=[De
 MAX_UPLOADS = 24  # how many uploads of one chain are compared
 METRICS = ("schedule", "commitment", "dispatch")
 MONTH_RE = re.compile(r"^\d{4}-\d{2}$")
+_LOAD_CACHE: dict[str, tuple[float, dict]] = {}
+_CACHE_TTL = 120
+
+
+def invalidate_revisions_cache() -> None:
+    _LOAD_CACHE.clear()
 
 # keep in step with COMPANY_ALIASES / getCompany() in the frontend
 _ALIASES = [(re.compile(rf"^{p}\b", re.I), label) for p, label in
@@ -67,6 +74,18 @@ def _lineage(db: Session, head: ScheduleSnapshot) -> list[ScheduleSnapshot]:
 
 
 def _load(db: Session, snapshot_id: str) -> dict[tuple[str, str, int], tuple]:
+    now = time.monotonic()
+    hit = _LOAD_CACHE.get(snapshot_id)
+    if hit and now - hit[0] < _CACHE_TTL:
+        return hit[1]
+    data = _load_uncached(db, snapshot_id)
+    if len(_LOAD_CACHE) >= 64:
+        _LOAD_CACHE.clear()
+    _LOAD_CACHE[snapshot_id] = (now, data)
+    return data
+
+
+def _load_uncached(db: Session, snapshot_id: str) -> dict[tuple[str, str, int], tuple]:
     rows = (
         db.query(
             ScheduleRow.customer, ScheduleRow.customer_group, ScheduleRow.part_no, ScheduleRow.line,

@@ -181,11 +181,16 @@ function RevisionsBody({
     else if (r.status === "down") cur.down += 1;
     else if (r.status === "new") cur.added += 1;
   }
-  const plantsOf = (co: string) =>
-    [...plantMap.values()]
-      .filter((pl) => pl.company === co)
-      .map((pl) => ({ pl, ...compare(pl.values, aIdx, bIdx) }))
-      .sort((x, y) => Math.abs(y.delta) - Math.abs(x.delta) || x.pl.customer.localeCompare(y.pl.customer));
+  const plantsByCompany = new Map<string, (ReturnType<typeof compare> & { pl: NonNullable<ReturnType<typeof plantMap.get>> })[]>();
+  for (const pl of plantMap.values()) {
+    const list = plantsByCompany.get(pl.company) ?? [];
+    list.push({ pl, ...compare(pl.values, aIdx, bIdx) });
+    plantsByCompany.set(pl.company, list);
+  }
+  for (const list of plantsByCompany.values()) {
+    list.sort((x, y) => Math.abs(y.delta) - Math.abs(x.delta) || x.pl.customer.localeCompare(y.pl.customer));
+  }
+  const plantsOf = (co: string) => plantsByCompany.get(co) ?? [];
   const expandableCompanies = companyRows.filter((r) => plantsOf(r.c.company).length > 1).map((r) => r.c.company);
   const allExpanded = expandableCompanies.length > 0 && expandableCompanies.every((co) => expanded.has(co));
   const toggleExpand = (co: string) =>

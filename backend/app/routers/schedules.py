@@ -5,7 +5,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, load_only
 from app.config import settings
 from app.db import get_db
 from app.models import PortalUser, ScheduleRow, ScheduleSnapshot
@@ -13,6 +13,7 @@ from app.routers.auth_audit import get_current_user, record_audit
 from starlette.concurrency import run_in_threadpool
 from app.services.excel_parser import ScheduleFileError, parse_schedule_workbook_with_report
 from app.services.merge import MIN_OVERLAP, merge_rows, overlap_ratio
+from app.routers.revisions import invalidate_revisions_cache
 
 router = APIRouter(prefix="/api/schedules", tags=["schedules"], dependencies=[Depends(get_current_user)])
 
@@ -262,6 +263,7 @@ def delete_snapshot(snapshot_id: str, db: Session = Depends(get_db), current_use
     db.query(ScheduleSnapshot).filter(ScheduleSnapshot.parent_id == snap.id).update({"parent_id": snap.parent_id})
     db.delete(snap)
     db.commit()
+    invalidate_revisions_cache()
     for f in Path(settings.uploads_dir).glob(f"{snapshot_id}_*"):
         f.unlink(missing_ok=True)
     record_audit(db, current_user.username, current_user.role, "SCHEDULE_DELETE", f"Deleted {fname}", "change")
@@ -322,6 +324,7 @@ def edit_schedule_row(
 
     if changes:
         db.commit()
+        invalidate_revisions_cache()
         part_label = f"{row.customer} / {row.part_no}".strip(" /")
         record_audit(
             db, current_user.username, current_user.role, "ROW_EDIT",
@@ -355,6 +358,7 @@ def delete_schedule_row(
     part_label = f"{row.customer} / {row.part_no}".strip(" /")
     db.delete(row)
     db.commit()
+    invalidate_revisions_cache()
     record_audit(db, current_user.username, current_user.role, "ROW_DELETE", f"Deleted schedule row {part_label}", "change")
     return {"status": "deleted", "id": row_id}
 
@@ -373,7 +377,12 @@ def get_schedule_analytics(
     target: float = 80.0,
     db: Session = Depends(get_db),
 ):
-    query = db.query(ScheduleRow)
+    query = db.query(ScheduleRow).options(
+        load_only(
+            ScheduleRow.customer, ScheduleRow.customer_group, ScheduleRow.part_no, ScheduleRow.line,
+            ScheduleRow.monthly_schedules, ScheduleRow.monthly_commitments, ScheduleRow.monthly_dispatches,
+        )
+    )
     if snapshotId and snapshotId != "__ALL__":
         query = query.filter(ScheduleRow.snapshot_id == snapshotId)
     else:
