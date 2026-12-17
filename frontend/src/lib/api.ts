@@ -44,6 +44,7 @@ export type ScheduleRowItem = {
   serialNo: string;
   customer: string;
   customerGroup: string;
+  company: string;
   customerCode: string;
   partNo: string;
   helper: string;

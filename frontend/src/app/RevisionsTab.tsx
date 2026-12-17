@@ -51,6 +51,12 @@ function getPlantLabel(customer: string, company: string): string {
   return parts.length > 1 ? parts.slice(1).join(",").trim() || raw : raw;
 }
 
+function plantName(customer: string, company: string): string {
+  return getPlantLabel(customer, company) === "Main / unspecified"
+    ? `${customer} (main plant, no plant name)`
+    : customer;
+}
+
 function uploadDate(d: string): string {
   const t = new Date(`${d}T00:00:00`);
   return Number.isNaN(t.getTime()) ? d : t.toLocaleDateString("en-IN", { day: "2-digit", month: "short" });
@@ -871,7 +877,11 @@ export default function RevisionsTab({
                   <span>{scope.type === "all" ? "All Companies & All Parts" : "← All Companies & All Parts"}</span>
                   <span className="text-[11px] text-slate-400">{scopeMenu.total} parts</span>
                 </button>
-
+                {scope.type === "company" && (
+                  <div className="bg-sky-50 px-3 py-2 text-xs font-semibold text-sky-700">
+                    ✓ All {scope.company} plants &amp; parts
+                  </div>
+                )}
                 {(scope.type === "plant" || scope.type === "part") && (
                   <button
                     type="button"
@@ -932,7 +942,7 @@ export default function RevisionsTab({
                         >
                           <span>
                             {isCurrent ? "✓ " : ""}
-                            {pl.customer}
+                            {plantName(pl.customer, pl.company)}
                           </span>
                           <span className="text-[11px] text-slate-400">{pl.parts} parts</span>
                         </button>
@@ -1030,6 +1040,12 @@ export default function RevisionsTab({
 
       {shown && shown.uploads.length > 1 && shown.summary && (
         <div className={loading ? "opacity-60 transition-opacity" : "transition-opacity"}>
+          {shown.summary.totals.every((t) => !t) && (
+            <div className="mb-4 rounded-lg border border-amber-200 bg-amber-50 px-4 py-2.5 text-xs font-semibold text-amber-900">
+              No quantity for this selection in {monthLabel(shown.selectedMonth)}. Try another month, or pick a
+              different plant.
+            </div>
+          )}
           <RevisionsBody
             key={`${shown.selectedMonth}|${shown.metric}|${sCompany}|${sPlant}|${sPart}|${resetToken}`}
             data={shown}

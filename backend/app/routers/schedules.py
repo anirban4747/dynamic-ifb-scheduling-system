@@ -14,6 +14,7 @@ from starlette.concurrency import run_in_threadpool
 from app.services.excel_parser import ScheduleFileError, parse_schedule_workbook_with_report
 from app.services.merge import MIN_OVERLAP, merge_rows, overlap_ratio
 from app.routers.revisions import invalidate_revisions_cache
+from app.services.company import clean, company_map
 
 router = APIRouter(prefix="/api/schedules", tags=["schedules"], dependencies=[Depends(get_current_user)])
 
@@ -216,6 +217,7 @@ def get_schedule_rows(snapshotId: str | None = None, db: Session = Depends(get_d
         if latest:
             query = query.filter(ScheduleRow.snapshot_id == latest.id)
     rows = query.order_by(ScheduleRow.id.asc()).all()
+    companies = company_map(r.customer_group or r.customer for r in rows)
     return {
         "count": len(rows),
         "rows": [
@@ -225,6 +227,7 @@ def get_schedule_rows(snapshotId: str | None = None, db: Session = Depends(get_d
                 "serialNo": r.serial_no or "",
                 "customer": r.customer or "",
                 "customerGroup": r.customer_group or r.customer or "",
+                "company": companies[clean(r.customer_group or r.customer)],
                 "customerCode": r.customer_code or "",
                 "partNo": r.part_no or "",
                 "helper": f"{r.customer_code or ''}{r.part_no or ''}",

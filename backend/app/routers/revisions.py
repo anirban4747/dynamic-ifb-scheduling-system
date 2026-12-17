@@ -15,6 +15,7 @@ from sqlalchemy.orm import Session
 from app.db import get_db
 from app.models import ScheduleRow, ScheduleSnapshot
 from app.routers.auth_audit import get_current_user
+from app.services.company import company_map
 
 router = APIRouter(prefix="/api/schedules", tags=["revisions"], dependencies=[Depends(get_current_user)])
 
@@ -28,19 +29,6 @@ _CACHE_TTL = 120
 def invalidate_revisions_cache() -> None:
     _LOAD_CACHE.clear()
 
-# keep in step with COMPANY_ALIASES / getCompany() in the frontend
-_ALIASES = [(re.compile(rf"^{p}\b", re.I), label) for p, label in
-            (("ifbapl", "IFBAPL"), ("ttr", "TTR"), ("mats", "MATS"), ("subros", "Subros"))]
-
-
-def _company(name: str) -> str:
-    raw = " ".join((name or "").split())
-    if not raw:
-        return "Unknown"
-    for pat, label in _ALIASES:
-        if pat.match(raw):
-            return label
-    return raw.split(",")[0].strip() or raw
 
 
 def _to_int(v: Any) -> int:
@@ -105,17 +93,17 @@ def _load_uncached(db: Session, snapshot_id: str) -> dict[tuple[str, str, int], 
         out[(*base, n)] = (name, part or "-", line or "", sched or {}, commit or {}, disp or {})
     return out
 
-def _scope_options(data: list[dict]) -> list[dict[str, str]]:
+def _scope_options(data: list[dict], cmap) -> list[dict[str, str]]:
     """Every (company, plant, part) seen in the chain, for the scope dropdown."""
     seen: dict[tuple[str, str], dict[str, str]] = {}
     for snap in data:
         for rec in snap.values():
             name, part, line = rec[0], rec[1], rec[2]
-            seen[(name, part)] = {"company": _company(name), "customer": name, "partNo": part, "line": line}
+            seen[(name, part)] = {"company": cmap[name], "customer": name, "partNo": part, "line": line}
     return sorted(seen.values(), key=lambda p: (p["company"], p["customer"], p["partNo"]))
 
 
-def _scope_keys(data: list[dict], company: str | None, plant: str | None, part_no: str | None):
+def _scope_keys(data: list[dict], cmap, company: str | None, plant: str | None, part_no: str | None):
     """Row keys that match the chosen scope, or None when no scope is chosen."""
     if not (company or plant or part_no):
         return None
@@ -123,7 +111,7 @@ def _scope_keys(data: list[dict], company: str | None, plant: str | None, part_n
     for snap in data:
         for key, rec in snap.items():
             name = rec[0]
-            if company and _company(name) != company:
+            if company and cmap[name] != company:
                 continue
             if plant and name != plant:
                 continue
@@ -216,8 +204,9 @@ def get_revisions(
 
     chain = _lineage(db, head)
     data = [_load(db, s.id) for s in chain]
-    scope_options = _scope_options(data)  # always the full list, so the dropdown never shrinks
-    allowed = _scope_keys(data, company, plant, partNo)
+    cmap = company_map(r[0] for s in data for r in s.values())
+    scope_options = _scope_options(data, cmap)
+    allowed = _scope_keys(data, cmap, company, plant, partNo)
     if allowed is not None:
         data = [{k: v for k, v in snap.items() if k in allowed} for snap in data]
     n = len(chain)
@@ -274,7 +263,7 @@ def get_revisions(
         is_new = n >= 2 and values[-2] is None and values[-1] is not None
         dp = d["deltaPrev"] or 0
         parts.append({
-            "customer": name, "company": _company(name), "partNo": part_no, "line": line,
+            "customer": name, "company": cmap[name], "partNo": part_no, "line": line,
             "values": values, **d, "changes": changes, "lastChange": last_change,
             "status": "new" if is_new else ("up" if dp > 0 else "down" if dp < 0 else "same"),
         })

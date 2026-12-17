@@ -228,6 +228,8 @@ def _parse_sheet(raw: pd.DataFrame, strict: bool) -> tuple[list[dict[str, Any]],
     month_cols: list[tuple[int, str, str]] = []  # (column index, "YYYY-MM", kind)
     for j in range(ncols):
         text = clean_text(headers[j])
+        if any(w in text.lower() for w in ("variance", "backlog", "production", "achievement", "revision", "part")):
+            continue
         mk = group_months[j] or month_from_text(text)
         if not mk:
             continue
@@ -241,7 +243,6 @@ def _parse_sheet(raw: pd.DataFrame, strict: bool) -> tuple[list[dict[str, Any]],
         info.update(status="skipped", reason="No month columns (e.g. Apr'26 schedule / Dispatch QTY) were found")
         return [], info
     info["months"] = sorted({mk for _, mk, _ in month_cols})
-    commit_months = {mk for _, mk, kind in month_cols if kind == "commit"}
 
     values = raw.to_numpy(dtype=object)
 
@@ -266,17 +267,11 @@ def _parse_sheet(raw: pd.DataFrame, strict: bool) -> tuple[list[dict[str, Any]],
         for j, mk, kind in month_cols:
             b = buckets[kind]
             b[mk] = b.get(mk, 0) + to_number(row[j])
-            if _is_blank(row[j]) or clean_text(row[j]) in ("", "-"):
+            if not re.search(r"\d", clean_text(row[j])):
                 blanks[kind].add(mk)  # remembered so a later merge never treats an empty cell as a real 0
             else:
                 blanks[kind].discard(mk)
 
-        # If a sheet has no separate commitment columns, commitment = schedule
-        for mk, v in schedules.items():
-            if mk not in commitments:
-                commitments[mk] = v
-                if mk not in commit_months:
-                    blanks["commit"].add(mk)  # stand-in value, not a real commitment
 
         sl = clean_text(cell(row, c_sl)) or str(r - header_idx)
         parsed.append({

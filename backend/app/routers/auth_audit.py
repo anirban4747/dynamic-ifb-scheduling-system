@@ -218,8 +218,7 @@ def get_current_user(
 def ensure_default_admin(db: Session):
     admin_user = settings.default_admin_user
     admin_pass = settings.default_admin_pass
-    existing = db.query(PortalUser).filter(PortalUser.username == admin_user).first()
-    if not existing:
+    if not db.query(PortalUser).first():
         db.add(
             PortalUser(
                 id=uuid4().hex[:12],
@@ -540,6 +539,8 @@ def post_audit_event(
     current_user: PortalUser = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
+    if body.action not in {"TAB_VIEW", "EXPORT", "FILTER_CHANGE"} or body.category not in {"dashboard", "export"}:
+        raise HTTPException(status_code=400, detail="Unknown audit event.")
     record_audit(db, current_user.username, current_user.role, body.action, body.summary, body.category)
     _touch_session(db, current_user.username, _extract_sid(authorization), increment_events=True)
     return {"status": "ok"}

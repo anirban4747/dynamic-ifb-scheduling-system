@@ -79,21 +79,9 @@ function formatNumber(n: number | null | undefined) {
   return new Intl.NumberFormat("en-IN").format(Number(n));
 }
 
-// Groups plant-level customer names ("MATS, Pune1", "MATS, Chennai") into one company
-const COMPANY_ALIASES: [RegExp, string][] = [
-  [/^ifbapl\b/i, "IFBAPL"],
-  [/^ttr\b/i, "TTR"],
-  [/^mats\b/i, "MATS"],
-  [/^subros\b/i, "Subros"],
-];
-
+let companyByName = new Map<string, string>();
 function getCompany(name: string): string {
-  const raw = (name || "").replace(/\s+/g, " ").trim();
-  if (!raw) return "Unknown";
-  for (const [re, label] of COMPANY_ALIASES) {
-    if (re.test(raw)) return label;
-  }
-  return raw.split(",")[0].trim() || raw;
+  return companyByName.get(normCust(name)) ?? normCust(name);
 }
 
 // "MATS, Pune1" -> "Pune1", "IFBAPL Door BLR" -> "Door BLR", "MATS" -> "Main / unspecified"
@@ -109,6 +97,12 @@ function getPlantLabel(customer: string, company: string): string {
   }
   const parts = raw.split(",");
   return parts.length > 1 ? parts.slice(1).join(",").trim() || raw : raw;
+}
+
+function plantName(customer: string, company: string): string {
+  return getPlantLabel(customer, company) === "Main / unspecified"
+    ? `${customer} (main plant, no plant name)`
+    : customer;
 }
 
 // Financial year runs April to March. "2026-08" -> "2026", "2027-02" -> "2026"
@@ -460,6 +454,7 @@ export default function Home() {
     }
   }, [currentUser]);
 
+  const requestRef = useRef(0);
   const rowsSourceRef = useRef<string | null>(null); // which sheet the loaded rows belong to
 
   const refreshData = useCallback(
@@ -472,6 +467,7 @@ export default function Home() {
     }) => {
       setLoading(true);
       setError("");
+      const requestId = ++requestRef.current;
       try {
         const baseSrc = opts?.preferredSource ?? selectedSource;
         const wantCust = opts?.resetCustomer ? "ALL" : (opts?.preferredCustomer ?? selectedCustomer);
@@ -502,11 +498,13 @@ export default function Home() {
           ]);
         }
 
+        if (requestId !== requestRef.current) return;
         if (snaps) setSnapshots(snaps);
         setSelectedSource(src);
         setSelectedCustomer(cust);
         setAnalytics(data);
         if (rows) {
+          companyByName = new Map(rows.map((r) => [normCust(r.customerGroup || r.customer), r.company]));
           setScheduleRows(rows);
           rowsSourceRef.current = src;
         }
@@ -521,9 +519,13 @@ export default function Home() {
         setSelectedYear(fyStartOf(data.selectedMonth));
         setTrendYear(fyStartOf(data.selectedMonth));
       } catch (err: unknown) {
-        setError(err instanceof Error ? err.message : "Failed to load schedule data.");
+        if (requestId === requestRef.current){
+          setError(err instanceof Error ? err.message : "Failed to load schedule data.");
+        }
       } finally {
-        setLoading(false);
+        if (requestId === requestRef.current) {
+          setLoading(false);
+        }
       }
     },
     [selectedSource, selectedCustomer, selectedMonth, targetPercent]
@@ -581,6 +583,9 @@ export default function Home() {
     let lastActivity = Date.now();
     let lastPing = Date.now();
     let timedOut = false;
+    const KEY = "ifb_last_activity";
+    localStorage.setItem(KEY, String(lastActivity));
+    const sync = () => { lastActivity = Math.max(lastActivity, Number(localStorage.getItem(KEY) || 0)); };
 
     const triggerTimeout = async () => {
       if (timedOut) return;
@@ -594,12 +599,14 @@ export default function Home() {
 
     const markActivity = () => {
       if (timedOut) return;
+      sync();
       const now = Date.now();
       if (now - lastActivity >= IDLE_TIMEOUT_MS) {
         triggerTimeout();
         return;
       }
       lastActivity = now;
+      localStorage.setItem(KEY, String(now));
     };
 
     const activityEvents: (keyof WindowEventMap)[] = [
@@ -613,6 +620,7 @@ export default function Home() {
     activityEvents.forEach((ev) => window.addEventListener(ev, markActivity, { passive: true }));
 
     const handleVisibility = () => {
+      sync();
       if (document.visibilityState === "visible" && Date.now() - lastActivity >= IDLE_TIMEOUT_MS) {
         triggerTimeout();
       }
@@ -620,6 +628,7 @@ export default function Home() {
     document.addEventListener("visibilitychange", handleVisibility);
 
     const interval = setInterval(() => {
+      sync();
       const now = Date.now();
       if (now - lastActivity >= IDLE_TIMEOUT_MS) {
         triggerTimeout();
@@ -1810,7 +1819,8 @@ const analysisAvailableMonths = useMemo(() => {
     }
 
     const rawMax = Math.max(1, ...visiblePoints.flatMap((p) => [p.demand, p.commitment, p.dispatched]));
-    const axisMax = Math.ceil(rawMax / 50000) * 50000 || 100000;
+    const step = 10 ** Math.floor(Math.log10(rawMax));
+    const axisMax = Math.ceil(rawMax / step) * step;
     const axisMid = Math.round(axisMax / 2);
     const selectedPt = visiblePoints.find((p) => p.month === analytics?.selectedMonth);
     const colMin = range === "all" && visiblePoints.length > 12 ? 68 : 52;
@@ -3148,7 +3158,11 @@ const analysisAvailableMonths = useMemo(() => {
                         <span>{analysisScope.type === "all" ? "All Companies & All Parts" : "← All Companies & All Parts"}</span>
                         <span className="text-[11px] text-slate-400">{scopeMenuData.totalParts} parts</span>
                       </button>
-
+                      {analysisScope.type === "company" && (
+                        <div className="bg-sky-50 px-3 py-2 text-xs font-semibold text-sky-700">
+                          ✓ All {analysisScope.company} plants &amp; parts
+                        </div>
+                      )}
                       {(analysisScope.type === "plant" || analysisScope.type === "part") && (
                         <button
                           type="button"
@@ -3259,7 +3273,7 @@ const analysisAvailableMonths = useMemo(() => {
                               >
                                 <span>
                                   {isCurrent ? "✓ " : ""}
-                                  {pl.customer}
+                                  {plantName(pl.customer, pl.company)}
                                 </span>
                                 <span className="text-[11px] text-slate-400">{pl.parts} parts</span>
                               </button>
