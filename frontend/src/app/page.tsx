@@ -430,6 +430,7 @@ export default function Home() {
   const [trendAnchor, setTrendAnchor] = useState<string | null>(null);
   const [scopeActiveIdx, setScopeActiveIdx] = useState<number>(-1);
   const [showShortcuts, setShowShortcuts] = useState<boolean>(false);
+  const [revisionsResetKey, setRevisionsResetKey] = useState<number>(0);
 
 
   const loadAdminUsers = useCallback(async (userArg?: PortalUserInfo | null) => {
@@ -2168,7 +2169,7 @@ const analysisAvailableMonths = useMemo(() => {
   }, [scopeActiveIdx, scopeDropdownOpen, scopeMenuData]);
 
     function resetAllFilters() {
-    // Shared
+    setRevisionsResetKey((k) => k + 1);
     setTargetPercent(80);
     // Analysis
     setAnalysisScope({ type: "all" });
@@ -3884,6 +3885,7 @@ const analysisAvailableMonths = useMemo(() => {
           {/* REVISIONS TAB */}
           {activeTab === "revisions" && (
             <RevisionsTab
+              resetToken={revisionsResetKey}
               snapshotId={selectedSource}
               month={selectedMonth}
               onMonthChange={(m) => refreshData({ preferredMonth: m })}

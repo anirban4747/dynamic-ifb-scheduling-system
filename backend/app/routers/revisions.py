@@ -86,6 +86,32 @@ def _load(db: Session, snapshot_id: str) -> dict[tuple[str, str, int], tuple]:
         out[(*base, n)] = (name, part or "-", line or "", sched or {}, commit or {}, disp or {})
     return out
 
+def _scope_options(data: list[dict]) -> list[dict[str, str]]:
+    """Every (company, plant, part) seen in the chain, for the scope dropdown."""
+    seen: dict[tuple[str, str], dict[str, str]] = {}
+    for snap in data:
+        for rec in snap.values():
+            name, part, line = rec[0], rec[1], rec[2]
+            seen[(name, part)] = {"company": _company(name), "customer": name, "partNo": part, "line": line}
+    return sorted(seen.values(), key=lambda p: (p["company"], p["customer"], p["partNo"]))
+
+
+def _scope_keys(data: list[dict], company: str | None, plant: str | None, part_no: str | None):
+    """Row keys that match the chosen scope, or None when no scope is chosen."""
+    if not (company or plant or part_no):
+        return None
+    allowed = set()
+    for snap in data:
+        for key, rec in snap.items():
+            name = rec[0]
+            if company and _company(name) != company:
+                continue
+            if plant and name != plant:
+                continue
+            if part_no and rec[1] != part_no:
+                continue
+            allowed.add(key)
+    return allowed
 
 def _val(rec: tuple, metric: str, month: str) -> int | None:
     _name, _part, _line, sched, commit, disp = rec
@@ -150,6 +176,9 @@ def get_revisions(
     snapshotId: str = "__ALL__",
     month: str | None = None,
     metric: str = "schedule",
+    company: str | None = None,
+    plant: str | None = None,
+    partNo: str | None = None,
     db: Session = Depends(get_db),
 ):
     if metric not in METRICS:
@@ -162,12 +191,16 @@ def get_revisions(
     else:
         head = db.query(ScheduleSnapshot).order_by(ScheduleSnapshot.uploaded_at.desc()).first()
     empty = {"metric": metric, "head": None, "uploads": [], "months": [], "selectedMonth": "",
-             "summary": None, "companies": [], "parts": []}
+             "summary": None, "companies": [], "parts": [], "scopeOptions": []}
     if head is None:
         return empty
 
     chain = _lineage(db, head)
     data = [_load(db, s.id) for s in chain]
+    scope_options = _scope_options(data)  # always the full list, so the dropdown never shrinks
+    allowed = _scope_keys(data, company, plant, partNo)
+    if allowed is not None:
+        data = [{k: v for k, v in snap.items() if k in allowed} for snap in data]
     n = len(chain)
 
     head_months = sorted({
@@ -192,7 +225,7 @@ def get_revisions(
     uploads = [{"snapshotId": s.id, "filename": s.filename, "snapshotDate": s.snapshot_date,
                 "uploadedAt": _iso(s.uploaded_at)} for s in chain]
     base = {"metric": metric, "head": {"snapshotId": head.id, "filename": head.filename}, "uploads": uploads,
-            "months": month_stats}
+            "months": month_stats, "scopeOptions": scope_options}
     if not month_stats:
         return {**empty, **base}
 

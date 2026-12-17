@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { Fragment, useEffect, useMemo, useRef, useState } from "react";
 import {
   fetchRevisions,
   postAuditEvent,
@@ -18,7 +18,11 @@ const METRICS: { key: RevisionMetric; label: string; bar: string }[] = [
   { key: "commitment", label: "IFB commitment", bar: "bg-blue-500" },
   { key: "dispatch", label: "Dispatched", bar: "bg-emerald-500" },
 ];
-
+type Scope =
+  | { type: "all" }
+  | { type: "company"; company: string }
+  | { type: "plant"; company: string; customer: string }
+  | { type: "part"; company: string; customer: string; partNo: string };
 type PartFilter = "all" | "up" | "down" | "new" | "same";
 type SortKey = "change" | "revisions" | "name";
 type Status = "up" | "down" | "same" | "new";
@@ -35,6 +39,16 @@ function monthLabel(ym: string): string {
   if (!/^\d{4}-\d{2}$/.test(ym)) return ym;
   const [y, m] = ym.split("-").map(Number);
   return `${SHORT_MONTHS[m - 1]}'${String(y).slice(-2)}`;
+}
+
+function getPlantLabel(customer: string, company: string): string {
+  const raw = (customer || "").replace(/\s+/g, " ").trim();
+  if (raw.toLowerCase().startsWith(company.toLowerCase())) {
+    const rest = raw.slice(company.length).replace(/^[,\s\-]+/, "").trim();
+    return rest || "Main / unspecified";
+  }
+  const parts = raw.split(",");
+  return parts.length > 1 ? parts.slice(1).join(",").trim() || raw : raw;
 }
 
 function uploadDate(d: string): string {
@@ -121,6 +135,8 @@ function RevisionsBody({
   const [search, setSearch] = useState<string>("");
   const [companyFilter, setCompanyFilter] = useState<string | null>(null);
   const [sortKey, setSortKey] = useState<SortKey>("change");
+  const [plantFilter, setPlantFilter] = useState<string | null>(null);
+  const [expanded, setExpanded] = useState<Set<string>>(new Set());
 
   const summary = data.summary!;
   const uploads = data.uploads;
@@ -145,6 +161,40 @@ function RevisionsBody({
     })
     .sort((x, y) => Math.abs(y.delta) - Math.abs(x.delta) || x.c.company.localeCompare(y.c.company));
   const maxCoDelta = Math.max(1, ...companyRows.map((r) => Math.abs(r.delta)));
+  const plantMap = new Map<
+    string,
+    { company: string; customer: string; values: (number | null)[]; parts: number; up: number; down: number; added: number }
+  >();
+  for (const r of partRows) {
+    const k = `${r.p.company}||${r.p.customer}`;
+    let pl = plantMap.get(k);
+    if (!pl) {
+      pl = { company: r.p.company, customer: r.p.customer, values: uploads.map(() => null), parts: 0, up: 0, down: 0, added: 0 };
+      plantMap.set(k, pl);
+    }
+    const cur = pl;
+    cur.parts += 1;
+    r.p.values.forEach((v, i) => {
+      if (v !== null) cur.values[i] = (cur.values[i] ?? 0) + v;
+    });
+    if (r.status === "up") cur.up += 1;
+    else if (r.status === "down") cur.down += 1;
+    else if (r.status === "new") cur.added += 1;
+  }
+  const plantsOf = (co: string) =>
+    [...plantMap.values()]
+      .filter((pl) => pl.company === co)
+      .map((pl) => ({ pl, ...compare(pl.values, aIdx, bIdx) }))
+      .sort((x, y) => Math.abs(y.delta) - Math.abs(x.delta) || x.pl.customer.localeCompare(y.pl.customer));
+  const expandableCompanies = companyRows.filter((r) => plantsOf(r.c.company).length > 1).map((r) => r.c.company);
+  const allExpanded = expandableCompanies.length > 0 && expandableCompanies.every((co) => expanded.has(co));
+  const toggleExpand = (co: string) =>
+    setExpanded((prev) => {
+      const next = new Set(prev);
+      if (next.has(co)) next.delete(co);
+      else next.add(co);
+      return next;
+    });
   const counts = {
     up: partRows.filter((r) => r.status === "up").length,
     down: partRows.filter((r) => r.status === "down").length,
@@ -152,7 +202,9 @@ function RevisionsBody({
     same: partRows.filter((r) => r.status === "same").length,
   };
 
-  const inCompany = partRows.filter((r) => !companyFilter || r.p.company === companyFilter);
+  const inCompany = partRows.filter(
+    (r) => (!companyFilter || r.p.company === companyFilter) && (!plantFilter || r.p.customer === plantFilter)
+  );
   const pillCounts = {
     all: inCompany.length,
     up: inCompany.filter((r) => r.status === "up").length,
@@ -373,9 +425,20 @@ function RevisionsBody({
 
       <div className="ifb-panel">
         <h3 className="text-base font-bold">By company</h3>
-        <p className="mb-3 text-xs text-slate-500">
-          Change from Upload {bIdx + 1} to Upload {aIdx + 1}, biggest first. Click a company to list only its parts below.
-        </p>
+        <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+          <p className="text-xs text-slate-500">
+            Change from Upload {bIdx + 1} to Upload {aIdx + 1}, biggest first. Click ▶ to see plants. Click a company or plant to list only its parts below.
+          </p>
+          {expandableCompanies.length > 0 && (
+            <button
+              type="button"
+              onClick={() => setExpanded(allExpanded ? new Set() : new Set(expandableCompanies))}
+              className="cursor-pointer rounded border border-slate-300 bg-white px-2.5 py-0.5 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+            >
+              {allExpanded ? "▲ Collapse all" : "▼ Expand all"}
+            </button>
+          )}
+        </div>
         <div className="max-h-[320px] overflow-auto rounded-lg border border-slate-200">
           <table className="w-full text-left text-xs">
             <thead className="sticky top-0 z-10 border-b border-slate-200 bg-slate-50 text-[11px] text-slate-500 uppercase shadow-[inset_0_-1px_0_#e2e8f0]">
@@ -389,31 +452,86 @@ function RevisionsBody({
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100">
-              {companyRows.map((r) => (
-                <tr
-                  key={r.c.company}
-                  onClick={() => {
-                    setCompanyFilter(companyFilter === r.c.company ? null : r.c.company);
-                    setFilter("all");
-                  }}
-                  className={`cursor-pointer transition-colors hover:bg-slate-50/80 ${companyFilter === r.c.company ? "bg-sky-50" : ""}`}
-                >
-                  <td className="px-3 py-2 font-bold text-slate-900">{r.c.company}</td>
-                  <td className="px-3 py-2 text-right text-slate-600">{r.c.parts}</td>
-                  <td className="px-3 py-2 text-right">{fmt(r.B)}</td>
-                  <td className="px-3 py-2 text-right font-semibold">{fmt(r.A)}</td>
-                  <td className="px-3 py-2 text-right">
-                    <Delta value={r.delta} base={r.B} />
-                    <span className="mt-1 ml-auto block h-1 w-24 rounded-full bg-slate-100">
-                      <span
-                        className={`block h-full rounded-full ${r.delta > 0 ? "bg-emerald-500" : "bg-red-500"}`}
-                        style={{ width: `${(Math.abs(r.delta) / maxCoDelta) * 100}%` }}
-                      />
-                    </span>
-                  </td>
-                  <td className="px-3 py-2 text-right text-slate-600">{r.up} / {r.down} / {r.added}</td>
-                </tr>
-              ))}
+              {companyRows.map((r) => {
+                const plants = plantsOf(r.c.company);
+                const expandable = plants.length > 1;
+                const open = expandable && expanded.has(r.c.company);
+                return (
+                  <Fragment key={r.c.company}>
+                    <tr
+                      onClick={() => {
+                        setCompanyFilter(companyFilter === r.c.company && !plantFilter ? null : r.c.company);
+                        setPlantFilter(null);
+                        setFilter("all");
+                      }}
+                      className={`cursor-pointer transition-colors hover:bg-slate-50/80 ${
+                        companyFilter === r.c.company && !plantFilter ? "bg-sky-50" : ""
+                      }`}
+                    >
+                      <td className="px-3 py-2 font-bold whitespace-nowrap text-slate-900">
+                        <span
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            if (expandable) toggleExpand(r.c.company);
+                          }}
+                          className={`inline-block w-5 text-[10px] text-slate-400 ${expandable ? "cursor-pointer hover:text-slate-700" : ""}`}
+                        >
+                          {expandable ? (open ? "▼" : "▶") : ""}
+                        </span>
+                        {r.c.company}
+                        {expandable && (
+                          <span className="ml-1.5 text-[10px] font-medium text-slate-400">{plants.length} plants</span>
+                        )}
+                      </td>
+                      <td className="px-3 py-2 text-right text-slate-600">{r.c.parts}</td>
+                      <td className="px-3 py-2 text-right">{fmt(r.B)}</td>
+                      <td className="px-3 py-2 text-right font-semibold">{fmt(r.A)}</td>
+                      <td className="px-3 py-2 text-right">
+                        <Delta value={r.delta} base={r.B} />
+                        <span className="mt-1 ml-auto block h-1 w-24 rounded-full bg-slate-100">
+                          <span
+                            className={`block h-full rounded-full ${r.delta > 0 ? "bg-emerald-500" : "bg-red-500"}`}
+                            style={{ width: `${(Math.abs(r.delta) / maxCoDelta) * 100}%` }}
+                          />
+                        </span>
+                      </td>
+                      <td className="px-3 py-2 text-right text-slate-600">{r.up} / {r.down} / {r.added}</td>
+                    </tr>
+
+                    {open &&
+                      plants.map((pr) => (
+                        <tr
+                          key={`${r.c.company}||${pr.pl.customer}`}
+                          onClick={() => {
+                            setCompanyFilter(r.c.company);
+                            setPlantFilter(plantFilter === pr.pl.customer ? null : pr.pl.customer);
+                            setFilter("all");
+                          }}
+                          className={`cursor-pointer text-[11px] transition-colors hover:bg-slate-100/80 ${
+                            plantFilter === pr.pl.customer ? "bg-sky-50" : "bg-slate-50"
+                          }`}
+                        >
+                          <td className="py-1.5 pr-3 pl-9 font-medium whitespace-nowrap text-slate-600">
+                            {getPlantLabel(pr.pl.customer, r.c.company)}
+                          </td>
+                          <td className="px-3 py-1.5 text-right text-slate-500">{pr.pl.parts}</td>
+                          <td className="px-3 py-1.5 text-right">{fmt(pr.B)}</td>
+                          <td className="px-3 py-1.5 text-right font-semibold">{fmt(pr.A)}</td>
+                          <td className="px-3 py-1.5 text-right">
+                            <Delta value={pr.delta} base={pr.B} />
+                            <span className="mt-1 ml-auto block h-1 w-24 rounded-full bg-slate-200">
+                              <span
+                                className={`block h-full rounded-full ${pr.delta > 0 ? "bg-emerald-500" : "bg-red-500"}`}
+                                style={{ width: `${(Math.abs(pr.delta) / maxCoDelta) * 100}%` }}
+                              />
+                            </span>
+                          </td>
+                          <td className="px-3 py-1.5 text-right text-slate-500">{pr.pl.up} / {pr.pl.down} / {pr.pl.added}</td>
+                        </tr>
+                      ))}
+                  </Fragment>
+                );
+              })}
             </tbody>
           </table>
         </div>
@@ -427,7 +545,20 @@ function RevisionsBody({
               {companyFilter && (
                 <span className="ml-2 rounded-full bg-sky-100 px-2.5 py-0.5 text-xs font-semibold text-sky-800">
                   {companyFilter}
-                  <button type="button" aria-label="Clear company filter" onClick={() => setCompanyFilter(null)} className="ml-1.5 cursor-pointer text-sky-700 hover:text-sky-900">✕</button>
+                  <button type="button" aria-label="Clear company filter" onClick={() => { setCompanyFilter(null); setPlantFilter(null); }} className="ml-1.5 cursor-pointer text-sky-700 hover:text-sky-900">✕</button>
+                </span>
+              )}
+              {plantFilter && companyFilter && (
+                <span className="ml-2 rounded-full bg-violet-100 px-2.5 py-0.5 text-xs font-semibold text-violet-800">
+                  {getPlantLabel(plantFilter, companyFilter)}
+                  <button
+                    type="button"
+                    aria-label="Clear plant filter"
+                    onClick={() => setPlantFilter(null)}
+                    className="ml-1.5 cursor-pointer text-violet-700 hover:text-violet-900"
+                  >
+                    ✕
+                  </button>
                 </span>
               )}
             </h3>
@@ -540,11 +671,13 @@ export default function RevisionsTab({
   month,
   onMonthChange,
   onOpenUpload,
+  resetToken = 0,
 }: {
   snapshotId: string;
   month: string;
   onMonthChange: (month: string) => void;
   onOpenUpload: () => void;
+  resetToken?: number;
 }) {
   const [metric, setMetric] = useState<RevisionMetric>("schedule");
   const [reloadToken, setReloadToken] = useState<number>(0);
@@ -553,11 +686,37 @@ export default function RevisionsTab({
   const [result, setResult] = useState<{ key: string; data: RevisionsResponse } | null>(null);
   const [failure, setFailure] = useState<{ key: string; message: string } | null>(null);
 
-  const key = `${snapshotId}|${month}|${metric}|${reloadToken}`;
+  const [scope, setScope] = useState<Scope>({ type: "all" });
+  const [scopeText, setScopeText] = useState<string>("");
+  const [scopeOpen, setScopeOpen] = useState<boolean>(false);
+  const scopeRef = useRef<HTMLDivElement | null>(null);
+  const [seenReset, setSeenReset] = useState<number>(resetToken);
+  if (seenReset !== resetToken) {
+    setSeenReset(resetToken);
+    setMetric("schedule");
+    setScope({ type: "all" });
+    setScopeText("");
+    setScopeOpen(false);
+    setNewId(null);
+    setOldId(null);
+  }
+
+  const sCompany = scope.type === "all" ? "" : scope.company;
+  const sPlant = scope.type === "plant" || scope.type === "part" ? scope.customer : "";
+  const sPart = scope.type === "part" ? scope.partNo : "";
+
+  const key = `${snapshotId}|${month}|${metric}|${reloadToken}|${sCompany}|${sPlant}|${sPart}`;
 
   useEffect(() => {
     let cancelled = false;
-    fetchRevisions({ snapshotId, month: month || undefined, metric })
+    fetchRevisions({
+      snapshotId,
+      month: month || undefined,
+      metric,
+      company: sCompany || undefined,
+      plant: sPlant || undefined,
+      partNo: sPart || undefined,
+    })
       .then((data) => {
         if (!cancelled) setResult({ key, data });
       })
@@ -567,7 +726,62 @@ export default function RevisionsTab({
     return () => {
       cancelled = true;
     };
-  }, [key, snapshotId, month, metric]);
+  }, [key, snapshotId, month, metric, sCompany, sPlant, sPart]);
+
+  useEffect(() => {
+    const handleOutside = (e: MouseEvent) => {
+      if (scopeRef.current && !scopeRef.current.contains(e.target as Node)) setScopeOpen(false);
+    };
+    document.addEventListener("mousedown", handleOutside);
+    return () => document.removeEventListener("mousedown", handleOutside);
+  }, []);
+
+    const scopeMenu = useMemo(() => {
+    const all = result?.data.scopeOptions ?? [];
+    const ctx = scope.type === "all" ? all : all.filter((p) => p.company === scope.company);
+    const tokens = scope.type === "all" ? scopeText.trim().toLowerCase().split(/\s+/).filter(Boolean) : [];
+    const match = (h: string) => tokens.length === 0 || tokens.every((t) => h.toLowerCase().includes(t));
+
+    const coMap = new Map<string, { plants: Set<string>; parts: number }>();
+    const plMap = new Map<string, { company: string; customer: string; parts: number }>();
+    for (const p of ctx) {
+      const c = coMap.get(p.company) || { plants: new Set<string>(), parts: 0 };
+      c.plants.add(p.customer);
+      c.parts += 1;
+      coMap.set(p.company, c);
+      const pk = `${p.company}||${p.customer}`;
+      const pl = plMap.get(pk) || { company: p.company, customer: p.customer, parts: 0 };
+      pl.parts += 1;
+      plMap.set(pk, pl);
+    }
+    const showPlants = scope.type !== "all" || tokens.length > 0;
+    return {
+      total: all.length,
+      companies:
+        scope.type === "all"
+          ? [...coMap.entries()]
+              .map(([company, v]) => ({ company, plants: v.plants.size, parts: v.parts }))
+              .filter((c) => match(c.company))
+              .sort((a, b) => a.company.localeCompare(b.company))
+          : [],
+      plants: showPlants
+        ? [...plMap.values()]
+            .filter((p) => match(p.customer))
+            .sort((a, b) => a.company.localeCompare(b.company) || a.customer.localeCompare(b.customer))
+        : [],
+      parts: ctx
+        .filter((p) => match(`${p.company} ${p.customer} ${p.partNo} ${p.line}`))
+        .sort((a, b) => a.customer.localeCompare(b.customer) || a.partNo.localeCompare(b.partNo)),
+    };
+  }, [result, scope, scopeText]);
+
+  function pickScope(next: Scope, text: string) {
+    setScope(next);
+    setScopeText(text);
+    setScopeOpen(false);
+    setNewId(null);
+    setOldId(null);
+  }
 
   const current = result && result.key === key ? result.data : null;
   const shown = current ?? result?.data ?? null; // keep the previous result on screen while the next one loads
@@ -604,6 +818,164 @@ export default function RevisionsTab({
               ))}
             </select>
           </label>
+          <div ref={scopeRef} className="relative flex items-center gap-2">
+            <span>Company / Plant / Part:</span>
+            <div className="relative">
+              <input
+                type="text"
+                value={scopeText}
+                data-shortcut-search="revisions"
+                onFocus={(e) => {
+                  setScopeOpen(true);
+                  if (scope.type !== "all") e.currentTarget.select();
+                }}
+                onMouseUp={(e) => {
+                  if (scope.type !== "all") e.preventDefault();
+                }}
+                onClick={() => setScopeOpen(true)}
+                onChange={(e) => {
+                  setScope({ type: "all" });
+                  setScopeText(e.target.value);
+                  setScopeOpen(true);
+                }}
+                placeholder="All companies, plants & parts..."
+                className="w-72 rounded-md border border-slate-300 bg-slate-50 py-1.5 pr-7 pl-2.5 text-xs font-normal text-slate-900 transition focus:border-blue-500 focus:ring-2 focus:ring-blue-500/15 focus:outline-none"
+              />
+              {(scopeText || scope.type !== "all") && (
+                <button
+                  type="button"
+                  title="Clear filter"
+                  onClick={() => pickScope({ type: "all" }, "")}
+                  className="absolute top-1/2 right-2 -translate-y-1/2 cursor-pointer rounded px-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700"
+                >
+                  ✕
+                </button>
+              )}
+            </div>
+
+            {scopeOpen && (
+              <div className="absolute top-full left-0 z-50 mt-1 max-h-80 w-[420px] overflow-y-auto rounded-lg border border-slate-200 bg-white font-normal shadow-xl">
+                <div className="border-b border-slate-100 px-3 py-1.5 text-[10px] font-bold tracking-wider text-slate-400 uppercase">
+                  {scope.type === "all" ? "RESET / ALL" : "BACK"}
+                </div>
+                <button
+                  type="button"
+                  onClick={() => pickScope({ type: "all" }, "")}
+                  className="flex w-full cursor-pointer items-center justify-between px-3 py-2 text-left text-xs font-medium text-slate-800 hover:bg-blue-50"
+                >
+                  <span>{scope.type === "all" ? "All Companies & All Parts" : "← All Companies & All Parts"}</span>
+                  <span className="text-[11px] text-slate-400">{scopeMenu.total} parts</span>
+                </button>
+
+                {(scope.type === "plant" || scope.type === "part") && (
+                  <button
+                    type="button"
+                    onClick={() => pickScope({ type: "company", company: scope.company }, scope.company)}
+                    className="flex w-full cursor-pointer items-center px-3 py-2 text-left text-xs font-medium text-slate-800 hover:bg-blue-50"
+                  >
+                    ← All {scope.company} plants &amp; parts
+                  </button>
+                )}
+                {scope.type === "part" && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      pickScope({ type: "plant", company: scope.company, customer: scope.customer }, scope.customer)
+                    }
+                    className="flex w-full cursor-pointer items-center px-3 py-2 text-left text-xs font-medium text-slate-800 hover:bg-blue-50"
+                  >
+                    ← All parts of {scope.customer}
+                  </button>
+                )}
+
+                {scopeMenu.companies.length > 0 && (
+                  <>
+                    <div className="border-y border-slate-100 bg-slate-50 px-3 py-1.5 text-[10px] font-bold tracking-wider text-slate-500 uppercase">
+                      COMPANIES
+                    </div>
+                    {scopeMenu.companies.map((c) => (
+                      <button
+                        key={c.company}
+                        type="button"
+                        onClick={() => pickScope({ type: "company", company: c.company }, c.company)}
+                        className="flex w-full cursor-pointer items-center justify-between px-3 py-2 text-left text-xs font-medium text-slate-800 hover:bg-blue-50"
+                      >
+                        <span>{c.company}</span>
+                        <span className="text-[11px] text-slate-400">
+                          {c.plants} {c.plants === 1 ? "plant" : "plants"} · {c.parts} parts
+                        </span>
+                      </button>
+                    ))}
+                  </>
+                )}
+
+                {scopeMenu.plants.length > 0 && (
+                  <>
+                    <div className="border-y border-slate-100 bg-slate-50 px-3 py-1.5 text-[10px] font-bold tracking-wider text-slate-500 uppercase">
+                      {scope.type === "all" ? "PLANTS" : `PLANTS OF ${scope.company.toUpperCase()}`}
+                    </div>
+                    {scopeMenu.plants.map((pl) => {
+                      const isCurrent = (scope.type === "plant" || scope.type === "part") && scope.customer === pl.customer;
+                      return (
+                        <button
+                          key={`${pl.company}-${pl.customer}`}
+                          type="button"
+                          onClick={() =>
+                            pickScope({ type: "plant", company: pl.company, customer: pl.customer }, pl.customer)
+                          }
+                          className="flex w-full cursor-pointer items-center justify-between px-3 py-2 text-left text-xs font-medium text-slate-800 hover:bg-blue-50"
+                        >
+                          <span>
+                            {isCurrent ? "✓ " : ""}
+                            {pl.customer}
+                          </span>
+                          <span className="text-[11px] text-slate-400">{pl.parts} parts</span>
+                        </button>
+                      );
+                    })}
+                  </>
+                )}
+
+                {scopeMenu.parts.length > 0 && (
+                  <>
+                    <div className="border-y border-slate-100 bg-slate-50 px-3 py-1.5 text-[10px] font-bold tracking-wider text-slate-500 uppercase">
+                      {scope.type === "all" ? `PARTS (${scopeMenu.parts.length})` : `PARTS OF ${scope.company.toUpperCase()} (${scopeMenu.parts.length})`}
+                    </div>
+                    {scopeMenu.parts.slice(0, 60).map((p) => {
+                      const isCurrent =
+                        scope.type === "part" && scope.customer === p.customer && scope.partNo === p.partNo;
+                      return (
+                        <button
+                          key={`${p.customer}-${p.partNo}`}
+                          type="button"
+                          onClick={() =>
+                            pickScope(
+                              { type: "part", company: p.company, customer: p.customer, partNo: p.partNo },
+                              `${p.customer} · ${p.partNo}`
+                            )
+                          }
+                          className="flex w-full cursor-pointer items-center justify-between gap-2 px-3 py-2 text-left text-xs hover:bg-blue-50"
+                        >
+                          <span>
+                            <span className="font-mono font-bold text-slate-900">
+                              {isCurrent ? "✓ " : ""}
+                              {p.partNo}
+                            </span>
+                            <span className="ml-2 font-medium text-slate-700">{p.customer}</span>
+                          </span>
+                          <span className="shrink-0 text-[11px] text-slate-400">{p.line}</span>
+                        </button>
+                      );
+                    })}
+                  </>
+                )}
+
+                {scopeMenu.companies.length === 0 && scopeMenu.plants.length === 0 && scopeMenu.parts.length === 0 && (
+                  <div className="px-3 py-4 text-center text-xs text-slate-400">No matches</div>
+                )}
+              </div>
+            )}
+          </div>
           <span className="flex items-center gap-2">
             Track
             <span className="inline-flex rounded-md border border-slate-300 bg-slate-100 p-0.5 font-semibold">
@@ -654,7 +1026,7 @@ export default function RevisionsTab({
       {shown && shown.uploads.length > 1 && shown.summary && (
         <div className={loading ? "opacity-60 transition-opacity" : "transition-opacity"}>
           <RevisionsBody
-            key={`${shown.selectedMonth}|${shown.metric}`}
+            key={`${shown.selectedMonth}|${shown.metric}|${sCompany}|${sPlant}|${sPart}|${resetToken}`}
             data={shown}
             aIdx={aIdx}
             bIdx={bIdx}

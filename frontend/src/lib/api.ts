@@ -458,6 +458,13 @@ export type RevisionSummary = RevisionDelta & {
   inactiveParts: number;
 };
 
+export type RevisionScopePart = {
+  company: string;
+  customer: string;
+  partNo: string;
+  line: string;
+};
+
 export type RevisionsResponse = {
   metric: RevisionMetric;
   head: { snapshotId: string; filename: string } | null;
@@ -468,14 +475,21 @@ export type RevisionsResponse = {
   metricTotals?: Partial<Record<RevisionMetric, (number | null)[]>>;
   companies: RevisionCompany[];
   parts: RevisionPart[];
+  scopeOptions?: RevisionScopePart[];
 };
 
 export async function fetchRevisions(params: {
   snapshotId: string;
   month?: string;
   metric: RevisionMetric;
+  company?: string;
+  plant?: string;
+  partNo?: string;
 }): Promise<RevisionsResponse> {
   const qs = new URLSearchParams({ snapshotId: params.snapshotId || "__ALL__", metric: params.metric });
   if (params.month) qs.set("month", params.month);
+  if (params.company) qs.set("company", params.company);
+  if (params.plant) qs.set("plant", params.plant);
+  if (params.partNo) qs.set("partNo", params.partNo);
   return apiFetch<RevisionsResponse>(`/api/schedules/revisions?${qs.toString()}`);
 }
