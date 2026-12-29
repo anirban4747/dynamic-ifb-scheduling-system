@@ -118,7 +118,7 @@ class ScheduleFileError(ValueError):
 def _month_label(mk: str) -> str:
     names = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
     y, m = mk.split("-")
-    return f"{names[int(m) - 1]}-{y[2:]}"
+    return f"{names[int(m) - 1]}'{y[2:]}"
 
 
 def _read_csv(file_bytes: bytes) -> pd.DataFrame:
@@ -272,7 +272,8 @@ def _parse_sheet(raw: pd.DataFrame, strict: bool) -> tuple[list[dict[str, Any]],
             else:
                 blanks[kind].discard(mk)
 
-
+        for mk in blanks["commit"]:
+            commitments.pop(mk, None)
         sl = clean_text(cell(row, c_sl)) or str(r - header_idx)
         parsed.append({
             "serial_no": sl,
@@ -348,7 +349,7 @@ def parse_schedule_workbook_with_report(
             cb = cur.setdefault("blank_cells", {"schedule": [], "commit": [], "dispatch": []})
             for kind, field in (("schedule", "monthly_schedules"), ("commit", "monthly_commitments"),
                                 ("dispatch", "monthly_dispatches")):
-                cb[kind] = sorted((set(cb.get(kind, [])) - set(item[field])) | set(nb.get(kind, [])))
+                cb[kind] = sorted((set(cb.get(kind, [])) - set(item[field])) | (set(nb.get(kind, [])) - set(cur[field])))
 
     result = [merged[k] for k in order]
     for i, item in enumerate(result, 1):

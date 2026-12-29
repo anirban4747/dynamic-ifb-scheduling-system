@@ -577,8 +577,8 @@ function RevisionsBody({
               History shows the request at each upload (hover for the files). Showing {filteredParts.length} of {data.parts.length} parts.
             </p>
           </div>
-          <button type="button" onClick={() => exportCsv(filteredParts)} className="cursor-pointer rounded-md border border-slate-300 px-3 py-1.5 text-xs font-semibold hover:bg-slate-50">
-            📥 Export to CSV
+          <button type="button" onClick={() => exportCsv(filteredParts)} data-export className="cursor-pointer rounded-md border border-slate-300 px-3 py-1.5 text-xs font-semibold hover:bg-slate-50">
+            📥 Export CSV
           </button>
         </div>
 
@@ -836,6 +836,7 @@ export default function RevisionsTab({
                 type="text"
                 value={scopeText}
                 data-shortcut-search="revisions"
+                onKeyDown={(e) => { if (e.key === "Escape") pickScope({ type: "all" }, ""); }}
                 onFocus={(e) => {
                   setScopeOpen(true);
                   if (scope.type !== "all") e.currentTarget.select();
@@ -1009,7 +1010,7 @@ export default function RevisionsTab({
         </div>
         <div className="flex items-center gap-3 text-xs text-slate-500">
           {shown && shown.uploads.length > 0 && <span>{shown.uploads.length} upload{shown.uploads.length === 1 ? "" : "s"} compared</span>}
-          <button type="button" onClick={() => setReloadToken((t) => t + 1)} className="cursor-pointer rounded-md border border-slate-300 bg-white px-3 py-1.5 font-semibold text-slate-700 hover:bg-slate-50">
+          <button type="button" onClick={() => setReloadToken((t) => t + 1)} data-refresh className="cursor-pointer rounded-md border border-slate-300 bg-white px-3 py-1.5 font-semibold text-slate-700 hover:bg-slate-50">
             🔄 Refresh
           </button>
         </div>

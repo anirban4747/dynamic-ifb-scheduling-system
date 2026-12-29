@@ -117,6 +117,11 @@ function fyLabelOf(startYear: string): string {
   return `FY ${y}-${String((y + 1) % 100).padStart(2, "0")}`;
 }
 
+function currentMonthKey(): string {
+  const d = new Date();
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}`;
+}
+
 function shiftMonthKey(ym: string, offset: number): string {
   if (!/^\d{4}-\d{2}$/.test(ym)) return ym;
   const [y, m] = ym.split("-").map(Number);
@@ -125,12 +130,6 @@ function shiftMonthKey(ym: string, offset: number): string {
 }
 
 function formatShortMonth(ym: string): string {
-  if (!/^\d{4}-\d{2}$/.test(ym)) return ym;
-  const [y, m] = ym.split("-").map(Number);
-  return `${SHORT_MONTHS[m - 1]}-${String(y).slice(-2)}`;
-}
-
-function formatQuoteMonth(ym: string): string {
   if (!/^\d{4}-\d{2}$/.test(ym)) return ym;
   const [y, m] = ym.split("-").map(Number);
   return `${SHORT_MONTHS[m - 1]}'${String(y).slice(-2)}`;
@@ -176,7 +175,7 @@ const SHORTCUT_GROUPS: { title: string; items: { keys: string[]; desc: string }[
   {
     title: "Actions",
     items: [
-      { keys: ["E"], desc: "Export CSV (Analysis, Records, Logs)" },
+      { keys: ["E"], desc: "Export CSV (Analysis, Records, Logs, Revisions)" },
       { keys: ["U"], desc: "Choose a file to upload" },
       { keys: ["R"], desc: "Refresh data" },
       { keys: ["C"], desc: "Reset all filters to default" },
@@ -774,6 +773,7 @@ export default function Home() {
   }, [analytics]);
 
   const topShortfallParts = useMemo(() => {
+    if (analytics && analytics.summary.totalDispatched === 0 && analytics.selectedMonth >= currentMonthKey()) return [];
     return (analytics?.partRows || [])
       .filter((r) => r.commitment > 0 && r.diff < 0)
       .sort((a, b) => a.diff - b.diff);
@@ -1170,7 +1170,7 @@ const analysisAvailableMonths = useMemo(() => {
           mComm += getCommit(pr, mk);
           mDisp += getDisp(pr, mk);
         }
-        if (mComm > 0) {
+        if (mComm > 0 && mk < currentMonthKey()) {
           activeMonths += 1;
           if (mDisp < mComm) shortMonths += 1;
         }
@@ -1691,7 +1691,7 @@ const analysisAvailableMonths = useMemo(() => {
   }
 
   function exportComparisonToCSV() {
-    const headers = ["Customer", "Part No", "Line", "Customer Schedule", "IFB Commitment", "IFB Dispatch", "Difference", "Achievement %", "Status"];
+    const headers = ["Customer", "Part No", "Line", "Customer schedule", "IFB Commitment", "Dispatched", "Difference", "Fill rate %", "Status"];
     const csv = [
       headers.join(","),
       ...filteredComparisonRows.map((r) => {
@@ -1726,7 +1726,7 @@ const analysisAvailableMonths = useMemo(() => {
     const headers = [
       "Sl No", "Customer", "Customer Code", "Part No", "Helper", "Customer Part No",
       "Line", "Description", formatShortMonth(m1Key), formatShortMonth(m2Key),
-      formatShortMonth(m3Key), "Actual Dispatch", "Backlog",
+      formatShortMonth(m3Key), "IFB Commitment", "Dispatched", "Backlog",
     ];
     const csv = [
       headers.join(","),
@@ -1744,7 +1744,7 @@ const analysisAvailableMonths = useMemo(() => {
           `"${String(r.customerPartNo).replace(/"/g, '""')}"`,
           `"${String(r.line).replace(/"/g, '""')}"`,
           `"${String(r.productDescription).replace(/"/g, '""')}"`,
-          q1, q2, q3, disp, q1 - disp,
+          q1, q2, q3, Number(r.monthlyCommitments?.[m1Key] ?? q1), disp, q1 - disp,
         ].join(",");
       }),
     ].join("\n");
@@ -1807,7 +1807,8 @@ const analysisAvailableMonths = useMemo(() => {
       });
     } else if (range === "6") {
       const WINDOW = 6;
-      const anchorIdx = trendAnchor ? points.findIndex((p) => p.month === trendAnchor) : -1;
+      const anchorMonth = trendAnchor ?? analytics?.selectedMonth;
+      const anchorIdx = points.findIndex((p) => p.month === anchorMonth);
       if (anchorIdx < 0 || points.length <= WINDOW) {
         // default (or fewer than 6 months in the sheet): latest months, however many exist
         visiblePoints = points.slice(-WINDOW);
@@ -1871,7 +1872,8 @@ const analysisAvailableMonths = useMemo(() => {
                   const isSel = pt.month === analytics?.selectedMonth;
                   const fyStart = range === "all" && pt.month.slice(5) === "04";
                   const fill = pt.fillRate;
-                  const chipClass =
+                  const pending = pt.hasData && pt.dispatched === 0 && pt.month >= currentMonthKey();
+                  const chipClass = pending ? "bg-sky-100 text-sky-700" :
                     fill === null
                       ? "bg-slate-100 text-slate-400"
                       : fill >= targetPercent
@@ -1907,23 +1909,23 @@ const analysisAvailableMonths = useMemo(() => {
                           className={`pointer-events-none absolute top-1 z-30 w-48 rounded-lg bg-slate-900/95 px-3 py-2 text-left text-[11px] text-white opacity-0 shadow-lg transition-opacity duration-150 group-hover:opacity-100 ${tooltipPos}`}
                         >
                           <div className="mb-1.5 flex items-center justify-between border-b border-slate-700 pb-1 font-bold">
-                            <span>{formatQuoteMonth(pt.month)}</span>
+                            <span>{formatShortMonth(pt.month)}</span>
                             <span className="text-emerald-300">
-                              {fill !== null ? `${fill.toFixed(1)}%` : "–"}
+                              {pending ? "Planned" : fill !== null ? `${fill.toFixed(1)}%` : "–"}
                             </span>
                           </div>
                           <div className="space-y-1">
                             <div className="flex items-center justify-between gap-2">
                               <span className="inline-flex items-center gap-1.5 text-slate-300">
                                 <i className="bar-demand inline-block h-2 w-2 rounded-xs" />
-                                Schedule
+                                Customer schedule
                               </span>
                               <span className="font-mono font-semibold">{formatNumber(pt.demand)}</span>
                             </div>
                             <div className="flex items-center justify-between gap-2">
                               <span className="inline-flex items-center gap-1.5 text-slate-300">
                                 <i className="bar-commit inline-block h-2 w-2 rounded-xs" />
-                                Commitment
+                                IFB commitment
                               </span>
                               <span className="font-mono font-semibold">{formatNumber(pt.commitment)}</span>
                             </div>
@@ -1937,7 +1939,7 @@ const analysisAvailableMonths = useMemo(() => {
                             <div className="mt-1 flex items-center justify-between gap-2 border-t border-slate-700 pt-1">
                               <span className="text-slate-300">Fill Rate</span>
                               <span className="font-mono font-bold text-emerald-300">
-                                {fill !== null ? `${fill.toFixed(1)}%` : "–"}
+                                {pending ? "Planned" : fill !== null ? `${fill.toFixed(1)}%` : "–"}
                               </span>
                             </div>
                           </div>
@@ -1956,15 +1958,18 @@ const analysisAvailableMonths = useMemo(() => {
                           <>
                             <div className="bar-demand w-2.5 sm:w-3 rounded-t" style={{ height: `${dPct}%` }} />
                             <div className="bar-commit w-2.5 sm:w-3 rounded-t" style={{ height: `${cPct}%` }} />
-                            <div className="bar-disp w-2.5 sm:w-3 rounded-t" style={{ height: `${pPct}%` }} />
+                            {pending
+                                ? <div className="w-2.5 sm:w-3 rounded-t border border-dashed border-emerald-400" style={{ height: `${cPct}%` }} />
+                                : <div className="bar-disp w-2.5 sm:w-3 rounded-t" style={{ height: `${pPct}%` }} />
+                            }
                           </>
                         )}
                       </div>
                       <span className={`mt-2 text-xs ${isSel ? "font-bold text-[#123b63]" : "font-medium text-slate-600"}`}>
-                        {formatQuoteMonth(pt.month)}
+                        {formatShortMonth(pt.month)}
                       </span>
                       <span className={`mt-1 rounded-full px-2 py-0.5 text-[11px] font-bold ${chipClass}`}>
-                        {fill !== null ? `${fill.toFixed(1)}%` : "–"}
+                        {pending ? "Planned" : fill !== null ? `${fill.toFixed(1)}%` : "–"}
                       </span>
                       {range === "all" && (fyStart || idx === 0) && (
                         <span className="mt-1.5 text-[9px] font-bold tracking-wide text-slate-400">
@@ -1981,8 +1986,8 @@ const analysisAvailableMonths = useMemo(() => {
 
         {showSummaryStrip && selectedPt && (
           <div className="mt-4 flex flex-wrap items-center gap-x-5 gap-y-1 rounded-lg border border-slate-200 bg-slate-50 px-4 py-2 text-xs text-slate-600">
-            <span className="font-bold text-[#123b63]">{formatQuoteMonth(selectedPt.month)}</span>
-            <span>Customer demand <strong className="text-slate-900">{formatNumber(selectedPt.demand)}</strong></span>
+            <span className="font-bold text-[#123b63]">{formatShortMonth(selectedPt.month)}</span>
+            <span>Customer schedule <strong className="text-slate-900">{formatNumber(selectedPt.demand)}</strong></span>
             <span>IFB commitment <strong className="text-slate-900">{formatNumber(selectedPt.commitment)}</strong></span>
             <span>Dispatched <strong className="text-slate-900">{formatNumber(selectedPt.dispatched)}</strong></span>
             <span>Fill rate <strong className="text-slate-900">{selectedPt.fillRate !== null ? `${selectedPt.fillRate.toFixed(1)}%` : "–"}</strong></span>
@@ -1994,6 +1999,8 @@ const analysisAvailableMonths = useMemo(() => {
 
   const rate = analytics?.summary.fulfillmentRate ?? null;
   const isAboveTarget = rate !== null && rate >= targetPercent;
+  const isPending = !!analytics && analytics.summary.totalDispatched === 0 && analytics.selectedMonth >= currentMonthKey();
+  const isAnalysisPending = analysisComputed.summary.totalDispatched === 0 && selectedMonth >= currentMonthKey();
   const m1 = analytics?.selectedMonth || "2026-09";
   const m2 = shiftMonthKey(m1, 1);
   const m3 = shiftMonthKey(m1, 2);
@@ -2358,11 +2365,13 @@ const analysisAvailableMonths = useMemo(() => {
           fileInputRef.current?.click();
           break;
         case "r":
+          document.querySelector<HTMLButtonElement>("[data-refresh]")?.click();
           refreshData();
           if (activeTab === "logs") loadAuditDashboard();
           if (activeTab === "users") loadAdminUsers();
           break;
         case "e":
+          if (activeTab === "revisions") document.querySelector<HTMLButtonElement>("[data-export]")?.click();
           if (activeTab === "analysis") exportComparisonToCSV();
           else if (activeTab === "records") exportRecordsToCSV();
           else if (activeTab === "logs" && isAdmin && auditView === "logs") exportAuditLogsToCSV();
@@ -2703,7 +2712,7 @@ const analysisAvailableMonths = useMemo(() => {
                   </label>
 
                   <label className="flex items-center gap-2">
-                    Source:
+                    Sheet:
                     <select
                       value={selectedSource}
                       onChange={(e) => refreshData({ preferredSource: e.target.value, resetCustomer: true })}
@@ -2791,7 +2800,7 @@ const analysisAvailableMonths = useMemo(() => {
                   {selectedCustomer === "ALL" ? "All customers" : selectedCustomer} · {formatShortMonth(selectedMonth)}
                 </h2>
                 <p className="text-xs text-slate-500">
-                  Source: {selectedSource === "__ALL__" ? "Latest Uploaded Sheet" : snapshots.find((s) => s.snapshotId === selectedSource)?.filename || selectedSource}
+                  Sheet: {selectedSource === "__ALL__" ? "Latest Uploaded Sheet" : snapshots.find((s) => s.snapshotId === selectedSource)?.filename || selectedSource}
                 </p>
               </div>
 
@@ -2833,9 +2842,9 @@ const analysisAvailableMonths = useMemo(() => {
                 <div className="ifb-panel border-t-4 border-t-emerald-600 flex items-start gap-3.5">
                   <span className="rounded bg-slate-100 p-2 text-xl">✅</span>
                   <div className="flex-1">
-                    <div className="text-[11px] font-bold uppercase text-slate-500">FULFILLMENT</div>
-                    <div className={`text-2xl font-extrabold tabular-nums ${isAboveTarget ? "text-emerald-600" : "text-red-600"}`}>
-                      {rate !== null ? `${rate.toFixed(1)}%` : "–"}
+                    <div className="text-[11px] font-bold uppercase text-slate-500">FILL RATE</div>
+                    <div className={`text-2xl font-extrabold tabular-nums ${isPending ? "text-slate-500" : isAboveTarget ? "text-emerald-600" : "text-red-600"}`}>
+                      {isPending ? "Not started" : rate !== null ? `${rate.toFixed(1)}%` : "–"}
                     </div>
                     <div className="mt-1.5 h-2 w-full rounded-full bg-slate-200 overflow-hidden">
                       <div
@@ -2843,7 +2852,7 @@ const analysisAvailableMonths = useMemo(() => {
                         style={{ width: `${Math.min(100, Math.max(0, rate ?? 0))}%` }}
                       />
                     </div>
-                    <div className="mt-1 text-xs text-slate-500">Target {targetPercent}% · {isAboveTarget ? "On target" : "Below target"}</div>
+                    <div className="mt-1 text-xs text-slate-500">Target {targetPercent}% · {isPending ? "No dispatch yet" : isAboveTarget ? "On target" : "Below target"}</div>
                   </div>
                 </div>
 
@@ -2852,14 +2861,16 @@ const analysisAvailableMonths = useMemo(() => {
                   <div>
                     <div className="text-[11px] font-bold uppercase text-slate-500">SHORTFALL</div>
                     <div className="text-2xl font-extrabold text-violet-700 tabular-nums">
-                      {(analytics?.summary.grossShortfall || 0) > 0 ? `-${formatNumber(analytics?.summary.grossShortfall)}` : "0"}
+                      {isPending ? "–" : (analytics?.summary.grossShortfall || 0) > 0 ? `-${formatNumber(analytics?.summary.grossShortfall)}` : "0"}
                     </div>
                     <div className="text-xs text-slate-500">
-                      {analytics?.summary.partsShortfall || 0} parts short · {formatNumber(analytics?.summary.grossSurplus || 0)} above plan
+                      {isPending ? 0 : analytics?.summary.partsShortfall || 0} parts short · {formatNumber(analytics?.summary.grossSurplus || 0)} above plan
                     </div>
-                    <div className="mt-0.5 text-[11px] font-medium text-amber-700">
-                      {dashboardExtras.zeroDispatchCount} committed parts with 0 dispatch ({formatNumber(dashboardExtras.zeroDispatchQty)} units)
-                    </div>
+                    {!isPending && (
+                      <div className="mt-0.5 text-[11px] font-medium text-amber-700">
+                        {dashboardExtras.zeroDispatchCount} committed parts with 0 dispatch ({formatNumber(dashboardExtras.zeroDispatchQty)} units)
+                      </div>
+                    )}
                   </div>
                 </div>
               </div>
@@ -2869,7 +2880,7 @@ const analysisAvailableMonths = useMemo(() => {
                 <div className="mb-3 flex items-center justify-between">
                   <div>
                     <h3 className="text-base font-bold">6-Month Trend</h3>
-                    <p className="text-xs text-slate-500">Shows the latest 6 months. Click a month to select it and centre the chart on it. The chip is dispatched ÷ commitment.</p>
+                    <p className="text-xs text-slate-500">Shows 6 months around the selected month. Click a month to select it and centre the chart on it. The chip is dispatched ÷ commitment.</p>
                   </div>
                   <button
                     type="button"
@@ -2922,13 +2933,13 @@ const analysisAvailableMonths = useMemo(() => {
                                   : "border-slate-200 bg-slate-50"
                               }`}
                             >
-                              {formatQuoteMonth(mk)}
+                              {formatShortMonth(mk)}
                             </th>
                           ))}
                           <th className="sticky top-0 z-20 whitespace-nowrap border-b border-l border-slate-200 bg-slate-100 px-3 py-2.5">
                             FY YTD
                             <div className="text-[9px] font-medium normal-case text-slate-400">
-                              {formatQuoteMonth(companyMonthHeatmap.months[0])}–{formatQuoteMonth(companyMonthHeatmap.months[companyMonthHeatmap.months.length - 1])}
+                              {formatShortMonth(companyMonthHeatmap.months[0])}–{formatShortMonth(companyMonthHeatmap.months[companyMonthHeatmap.months.length - 1])}
                             </div>
                           </th>
                         </tr>
@@ -2957,7 +2968,7 @@ const analysisAvailableMonths = useMemo(() => {
                                     key={mk}
                                     title={
                                       c
-                                        ? `${co} · ${formatQuoteMonth(mk)}\nCommitment ${formatNumber(c.commitment)}\nDispatched ${formatNumber(c.dispatched)}`
+                                        ? `${co} · ${formatShortMonth(mk)}\nIFB commitment ${formatNumber(c.commitment)}\nDispatched ${formatNumber(c.dispatched)}`
                                         : ""
                                     }
                                     className={`border-b border-l border-white px-3 py-2 ${matrixTone(c?.commitment ?? 0, c?.dispatched ?? 0)} ${
@@ -2982,7 +2993,7 @@ const analysisAvailableMonths = useMemo(() => {
                                 );
                               })}
                               <td
-                                title={y ? `Commitment ${formatNumber(y.commitment)}\nDispatched ${formatNumber(y.dispatched)}` : ""}
+                                title={y ? `IFB commitment ${formatNumber(y.commitment)}\nDispatched ${formatNumber(y.dispatched)}` : ""}
                                 className={`border-b border-l border-slate-200 px-3 py-2 font-bold ${matrixTone(y?.commitment ?? 0, y?.dispatched ?? 0)}`}
                               >
                                 {y && y.commitment > 0 ? `${((y.dispatched / y.commitment) * 100).toFixed(1)}%` : "–"}
@@ -3033,7 +3044,7 @@ const analysisAvailableMonths = useMemo(() => {
                       <tr>
                         <th className="py-2 pr-3">Part No.</th>
                         <th className="py-2 pr-3">Customer</th>
-                        <th className="py-2 pr-3 text-right">Committed</th>
+                        <th className="py-2 pr-3 text-right">IFB commitment</th>
                         <th className="py-2 pr-3 text-right">Dispatched</th>
                         <th className="py-2 pr-3 text-right">Short</th>
                         <th className="py-2">Fill Rate</th>
@@ -3062,7 +3073,7 @@ const analysisAvailableMonths = useMemo(() => {
             <>
               <div className="ifb-panel grid grid-cols-1 gap-4 md:grid-cols-5">
                 <label className="flex flex-col gap-1 text-xs font-bold">
-                  Excel Sheet:
+                  Sheet:
                   <select
                     value={selectedSource}
                     onChange={(e) => {
@@ -3361,7 +3372,7 @@ const analysisAvailableMonths = useMemo(() => {
                     className="rounded-md border border-slate-300 px-2.5 py-2 font-semibold"
                   >
                     <option value="PREV">
-                      Previous month{selectedMonth ? ` (${formatQuoteMonth(shiftMonthKey(selectedMonth, -1))})` : ""}
+                      Previous month{selectedMonth ? ` (${formatShortMonth(shiftMonthKey(selectedMonth, -1))})` : ""}
                     </option>
                     <option value="NONE">No comparison</option>
                     {analysisAvailableMonths.filter((m) => m !== selectedMonth).length > 0 && (
@@ -3381,19 +3392,19 @@ const analysisAvailableMonths = useMemo(() => {
 
               <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
                 <div className="ifb-panel">
-                  <div className="text-[11px] font-bold uppercase text-slate-500">PLANNED / COMMITTED</div>
+                  <div className="text-[11px] font-bold uppercase text-slate-500">IFB COMMITMENT</div>
                   <div className="mt-1 text-2xl font-extrabold">{formatNumber(analysisComputed.summary.totalCommitment)}</div>
-                  <div className="text-xs text-slate-500">Committed Units ({formatQuoteMonth(selectedMonth)})</div>
+                  <div className="text-xs text-slate-500">Committed Units ({formatShortMonth(selectedMonth)})</div>
                 </div>
                 <div className="ifb-panel">
-                  <div className="text-[11px] font-bold uppercase text-slate-500">ACTUAL DISPATCHED</div>
+                  <div className="text-[11px] font-bold uppercase text-slate-500">DISPATCHED</div>
                   <div className="mt-1 text-2xl font-extrabold">{formatNumber(analysisComputed.summary.totalDispatched)}</div>
-                  <div className="text-xs text-slate-500">Shipped Units ({formatQuoteMonth(selectedMonth)})</div>
+                  <div className="text-xs text-slate-500">Shipped Units ({formatShortMonth(selectedMonth)})</div>
                 </div>
                 <div className="ifb-panel border-l-4 border-l-blue-600">
                   <div className="text-[11px] font-bold uppercase text-slate-500">SHORTFALL VS COMMITMENT</div>
                   <div className="mt-1 text-2xl font-extrabold">
-                    {analysisComputed.summary.grossShortfall > 0
+                    {isAnalysisPending ? "–" : analysisComputed.summary.grossShortfall > 0
                       ? `- ${formatNumber(analysisComputed.summary.grossShortfall)}`
                       : "0"}
                   </div>
@@ -3402,9 +3413,9 @@ const analysisAvailableMonths = useMemo(() => {
                   </div>
                 </div>
                 <div className="ifb-panel border-l-4 border-l-emerald-600">
-                  <div className="text-[11px] font-bold uppercase text-slate-500">FULFILLMENT RATE</div>
+                  <div className="text-[11px] font-bold uppercase text-slate-500">FILL RATE</div>
                   <div className="mt-1 text-2xl font-extrabold">
-                    {analysisComputed.summary.fulfillmentRate !== null
+                    {isAnalysisPending ? "Not started" : analysisComputed.summary.fulfillmentRate !== null
                       ? `${analysisComputed.summary.fulfillmentRate.toFixed(1)}%`
                       : "0%"}
                   </div>
@@ -3480,7 +3491,7 @@ const analysisAvailableMonths = useMemo(() => {
               <div className="ifb-panel">
                 <div className="mb-3 flex flex-wrap items-start justify-between gap-3">
                   <div>
-                    <h3 className="text-base font-bold">Product Line × Company · {formatQuoteMonth(selectedMonth)}</h3>
+                    <h3 className="text-base font-bold">Product Line × Company · {formatShortMonth(selectedMonth)}</h3>
                     <p className="text-xs text-slate-500">
                       Dispatched ÷ commitment for each company and product line in the selected scope. Plants of the same company (e.g. MATS Pune1, Pune2, Chennai) are combined.
                     </p>
@@ -3575,7 +3586,7 @@ const analysisAvailableMonths = useMemo(() => {
                                     key={ln}
                                     title={
                                       c
-                                        ? `${co} · ${ln}\nCommitment ${formatNumber(c.commitment)}\nDispatched ${formatNumber(c.dispatched)}`
+                                        ? `${co} · ${ln}\nIFB commitment ${formatNumber(c.commitment)}\nDispatched ${formatNumber(c.dispatched)}`
                                         : ""
                                     }
                                     className={`border-b border-l border-white px-3 py-2 ${matrixTone(c?.commitment ?? 0, c?.dispatched ?? 0)}`}
@@ -3604,7 +3615,7 @@ const analysisAvailableMonths = useMemo(() => {
                                           key={ln}
                                           title={
                                             c
-                                              ? `${pl} · ${ln}\nCommitment ${formatNumber(c.commitment)}\nDispatched ${formatNumber(c.dispatched)}`
+                                              ? `${pl} · ${ln}\nIFB commitment ${formatNumber(c.commitment)}\nDispatched ${formatNumber(c.dispatched)}`
                                               : ""
                                           }
                                           className={`border-b border-l border-white px-3 py-1.5 ${matrixTone(c?.commitment ?? 0, c?.dispatched ?? 0)}`}
@@ -3644,12 +3655,12 @@ const analysisAvailableMonths = useMemo(() => {
               <div className="ifb-panel">
                 <div className="mb-3 flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 pb-3">
                   <div>
-                    <h3 className="text-base font-bold">Part-wise Schedule Comparison · {formatQuoteMonth(selectedMonth)}</h3>
+                    <h3 className="text-base font-bold">Part-wise Schedule Comparison · {formatShortMonth(selectedMonth)}</h3>
                     <p className="text-xs text-slate-500">
                       {analysisScopeLabel}
                       {compareMonthKey && (
                         <>
-                          {" "}· Customer schedule {formatQuoteMonth(selectedMonth)} vs {formatQuoteMonth(compareMonthKey)}:{" "}
+                          {" "}· Customer schedule {formatShortMonth(selectedMonth)} vs {formatShortMonth(compareMonthKey)}:{" "}
                           {analysisComputed.counts.momDiff >= 0 ? "+" : ""}
                           {formatNumber(analysisComputed.counts.momDiff)} units
                           {analysisComputed.counts.momPct !== null
@@ -3661,7 +3672,7 @@ const analysisAvailableMonths = useMemo(() => {
                     </p>
                   </div>
                   <button type="button" onClick={exportComparisonToCSV} className="rounded-md border border-slate-300 px-3 py-1.5 text-xs font-semibold hover:bg-slate-50">
-                    📥 Export to CSV
+                    📥 Export CSV
                   </button>
                 </div>
 
@@ -3705,11 +3716,11 @@ const analysisAvailableMonths = useMemo(() => {
                             { key: "customer", label: "Customer", align: "text-left" },
                             { key: "partNo", label: "Part No.", align: "text-left" },
                             { key: "line", label: "Line", align: "text-left" },
-                            { key: "demand", label: "Customer Schedule", align: "text-right" },
+                            { key: "demand", label: "Customer schedule", align: "text-right" },
                             { key: "commitment", label: "IFB Commitment", align: "text-right text-blue-700" },
-                            { key: "dispatched", label: "IFB Dispatch", align: "text-right" },
+                            { key: "dispatched", label: "Dispatched", align: "text-right" },
                             { key: "diff", label: "Difference", align: "text-right" },
-                            { key: "achievementRate", label: "Achievement %", align: "text-right" },
+                            { key: "achievementRate", label: "Fill rate %", align: "text-right" },
                           ] as { key: CmpSortKey; label: string; align: string }[]
                         ).map((col) => (
                           <th
@@ -3728,7 +3739,7 @@ const analysisAvailableMonths = useMemo(() => {
                             onClick={() => toggleCmpSort("compareDelta")}
                             className="cursor-pointer py-2.5 px-2 text-right hover:text-slate-900"
                           >
-                            Schedule Δ vs {formatQuoteMonth(compareMonthKey)}
+                            Schedule Δ vs {formatShortMonth(compareMonthKey)}
                             {cmpSortKey === "compareDelta" && (
                               <span className="ml-1 text-[10px]">{cmpSortDir === "asc" ? "▲" : "▼"}</span>
                             )}
@@ -3821,7 +3832,7 @@ const analysisAvailableMonths = useMemo(() => {
                           Product Line{lineSortKey === "line" && <span className="ml-1 text-[10px]">{lineSortDir === "asc" ? "▲" : "▼"}</span>}
                         </th>
                         <th className="cursor-pointer py-2.5 px-3 text-right hover:text-slate-900" onClick={() => toggleLineSort("commitment")}>
-                          Commitment{lineSortKey === "commitment" && <span className="ml-1 text-[10px]">{lineSortDir === "asc" ? "▲" : "▼"}</span>}
+                          IFB commitment{lineSortKey === "commitment" && <span className="ml-1 text-[10px]">{lineSortDir === "asc" ? "▲" : "▼"}</span>}
                         </th>
                         <th className="cursor-pointer py-2.5 px-3 text-right hover:text-slate-900" onClick={() => toggleLineSort("dispatched")}>
                           Dispatched{lineSortKey === "dispatched" && <span className="ml-1 text-[10px]">{lineSortDir === "asc" ? "▲" : "▼"}</span>}
@@ -3923,7 +3934,7 @@ const analysisAvailableMonths = useMemo(() => {
                 </div>
                 <div className="flex gap-2">
                   <button type="button" onClick={exportRecordsToCSV} className="rounded-md border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold hover:bg-slate-50">
-                    📥 Export to CSV
+                    📥 Export CSV
                   </button>
                   <button type="button" onClick={() => switchTab("upload")} className="rounded-md bg-[#123b63] px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-[#0c2844]">
                     + Upload Schedule
@@ -4008,7 +4019,7 @@ const analysisAvailableMonths = useMemo(() => {
                       <th className="py-2 px-2 text-right bg-yellow-50 text-yellow-800">{formatShortMonth(m2)}</th>
                       <th className="py-2 px-2 text-right bg-yellow-50 text-yellow-800">{formatShortMonth(m3)}</th>
                       <th className="py-2 px-2 text-right text-blue-700">IFB Commitment ✎</th>
-                      <th className="py-2 px-2 text-right">Actual Dispatch ✎</th>
+                      <th className="py-2 px-2 text-right">Dispatched ✎</th>
                       <th className="py-2 px-2 text-right">Backlog</th>
                       <th className="py-2 px-2 text-center">Actions</th>
                     </tr>
@@ -4236,7 +4247,7 @@ const analysisAvailableMonths = useMemo(() => {
                     onClick={() => refreshData()}
                     className="rounded-md border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold hover:bg-slate-50"
                   >
-                    🔄 Refresh List
+                    🔄 Refresh
                   </button>
                 </div>
 
@@ -4317,7 +4328,7 @@ const analysisAvailableMonths = useMemo(() => {
                   <p className="text-xs text-slate-500">Add or remove portal accounts. Changes are saved to the server&apos;s user store.</p>
                 </div>
                 <button type="button" onClick={() => loadAdminUsers()} className="rounded-md border border-slate-300 px-3 py-1.5 text-xs font-semibold">
-                  🔄 Refresh Users
+                  🔄 Refresh
                 </button>
               </div>
 

@@ -475,6 +475,7 @@ def delete_user(
     target = db.query(PortalUser).filter(PortalUser.id == user_id).first()
     if not target:
         raise HTTPException(status_code=404, detail="User not found.")
+    _revoke_user_sessions(db, target.id)
     db.delete(target)
     db.commit()
     record_audit(db, current_user.username, current_user.role, "USER_DELETE", f"Removed user {target.username}", "admin")

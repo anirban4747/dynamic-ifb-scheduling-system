@@ -1,7 +1,7 @@
 ﻿import re
 from pydantic import BaseModel, Field
 import logging
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 from pathlib import Path
 from uuid import uuid4
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
@@ -407,11 +407,13 @@ def get_schedule_analytics(
             month_set.add(m)
 
     available_months = sorted(month_set)
-    current_ym = datetime.now(timezone.utc).strftime("%Y-%m")
+    current_ym = datetime.now(timezone(timedelta(hours=5, minutes=30))).strftime("%Y-%m")
     dispatch_months = sorted(
         {m for r in all_rows for m, v in (r.monthly_dispatches or {}).items() if _to_int(v) > 0}
     )
-    default_month = dispatch_months[-1] if dispatch_months else (available_months[-1] if available_months else current_ym)
+    default_month = current_ym if current_ym in available_months else (
+        dispatch_months[-1] if dispatch_months else (available_months[-1] if available_months else current_ym)
+    )
     selected_month = month if month in available_months else default_month
 
     prev_month = _shift_ym(selected_month, -1)
